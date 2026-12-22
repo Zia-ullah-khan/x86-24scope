@@ -26,6 +26,7 @@ extern con_put_hex
 extern con_newline
 extern serial_put_hex
 extern sleep_ms
+extern get_ticks
 extern pmm_alloc_page
 extern vmm_map_mmio
 extern pci_read_config
@@ -164,6 +165,7 @@ TCTL_COLD_SHIFT equ 12
 
 NUM_RX_DESC    equ 32
 NUM_TX_DESC    equ 32
+TX_STALL_MS    equ 100
 RX_BUF_SIZE    equ 2048
 
 ; Bits used by the bring-up sequence
@@ -1021,6 +1023,36 @@ e1000_driver_send:
     pop rsi
 .tx_ready:
 
+    ; Frames are queued without waiting for the wire. Watch the hardware's
+    ; head pointer instead: frames pending and no movement means a stall.
+    mov r14d, TX_STALL_MS           ; naps allowed while the ring is full
+.check_ring:
+    call get_ticks
+    mov ecx, [rbx + E1000_TDH]
+    cmp ecx, [tx_cur]
+    je .progress                    ; everything sent
+    cmp ecx, [tx_last_head]
+    jne .progress
+    sub rax, [tx_progress_tick]
+    cmp rax, TX_STALL_MS
+    ja .stalled
+    jmp .check_room
+.progress:
+    mov [tx_last_head], ecx
+    mov [tx_progress_tick], rax
+.check_room:
+    mov eax, [tx_cur]
+    sub eax, ecx
+    and eax, NUM_TX_DESC - 1        ; frames pending
+    cmp eax, NUM_TX_DESC - 2
+    jb .have_room
+    dec r14d
+    jz .stalled
+    mov rcx, 1
+    call sleep_ms
+    jmp .check_ring
+.have_room:
+
     ; Each descriptor owns its buffer, so a frame still being fetched is safe
     mov r13d, [tx_cur]
     lea rax, [tx_bufs]
@@ -1062,23 +1094,9 @@ e1000_driver_send:
     jnz .write_tail
 .tail_ok:
 
-    ; Normally done within microseconds; spin briefly before sleeping
-    mov ecx, 2000
-.spin:
-    cmp [rbx + E1000_TDH], r13d
-    je .done
-    pause
-    dec ecx
-    jnz .spin
-    mov r14d, 100
-.wait:
-    mov rcx, 1
-    call sleep_ms
-    cmp [rbx + E1000_TDH], r13d
-    je .done
-    dec r14d
-    jnz .wait
+    jmp .done
 
+.stalled:
     ; Stalled. If the cable was pulled just wait for link, otherwise report
     ; and rebuild the transmitter from reset.
     test dword [rbx + E1000_STATUS], STATUS_LU
@@ -1087,7 +1105,7 @@ e1000_driver_send:
     call e1000_dump_stats
 .restart:
     xor ecx, ecx
-    call e1000_hw_start
+    call e1000_hw_start             ; this frame is lost; TCP and DHCP resend
 
 .done:
     pop r14
@@ -1434,6 +1452,9 @@ tx_ring_phys dq 0
 e1000_bdf dd 0
 rx_cur dd 0
 tx_cur dd 0
+tx_last_head dd 0
+align 8
+tx_progress_tick dq 0
 e1000_device_id dw 0
 e1000_class db 0
 e1000_tx_on db 0

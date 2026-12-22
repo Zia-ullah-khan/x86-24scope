@@ -29,9 +29,16 @@ RTL_ISR             equ 0x3E
 RTL_TCR             equ 0x40
 RTL_RCR             equ 0x44
 RTL_CFG9346         equ 0x50
+RTL_PHYSTATUS       equ 0x6C
 RTL_RMS             equ 0xDA
 RTL_CPLUSCMD        equ 0xE0
 RTL_RDSAR           equ 0xE4
+RTL_MISC            equ 0xF0
+
+PHYSTATUS_LINK      equ 0x02
+MISC_RXDV_GATED     equ (1 << 19)
+RTL_XID_8168G       equ 0x4C0       ; first of the 8168G/H/EP generation
+RXDESC_ERROR        equ (1 << 21)
 
 CMD_RESET           equ 0x10
 CMD_RX_EN           equ 0x08
@@ -109,12 +116,40 @@ rtl8169_driver_init:
     mov ax, [rbx + RTL_CPLUSCMD]
     or ax, 1
     mov [rbx + RTL_CPLUSCMD], ax
-    mov dword [rbx + RTL_RCR], 0x0000E70E
-    mov dword [rbx + RTL_TCR], 0x03000700
+
+    ; Chip generation: 8168G and newer hold RX behind a gate that firmware may
+    ; leave closed, and use a different RX configuration
+    mov r12d, 0x0000E70E
+    mov eax, [rbx + RTL_TCR]
+    shr eax, 20
+    and eax, 0x7CF
+    cmp eax, RTL_XID_8168G
+    jb .old_chip
+    mov r12d, 0x0000CF0E
+    and dword [rbx + RTL_MISC], ~MISC_RXDV_GATED
+.old_chip:
     mov word [rbx + RTL_IMR], 0
     mov word [rbx + RTL_ISR], 0xFFFF
     mov byte [rbx + RTL_CFG9346], 0x00
     mov byte [rbx + RTL_CMD], CMD_TX_EN | CMD_RX_EN
+    ; These two are only accepted once RX/TX are enabled
+    mov [rbx + RTL_RCR], r12d
+    mov dword [rbx + RTL_TCR], 0x03000700
+
+    ; Give the link up to 5 s so DHCP does not start on a dead wire
+    mov r12d, 250
+.wait_link:
+    test byte [rbx + RTL_PHYSTATUS], PHYSTATUS_LINK
+    jnz .link_done
+    mov rcx, 20
+    call sleep_ms
+    dec r12d
+    jnz .wait_link
+    lea rcx, [msg_rtl_nolink]
+    call con_puts
+    lea rcx, [msg_rtl_nolink]
+    call serial_puts
+.link_done:
 
     mov byte [rtl_ready], 1
     lea rcx, [msg_rtl_ok]
@@ -210,10 +245,17 @@ rtl_setup_tx:
     xor eax, eax
     rep stosq
 
+    ; One buffer per descriptor: a frame must stay intact until it is sent
+    xor ebx, ebx
+.alloc_tx_bufs:
     call pmm_alloc_page
     test rax, rax
     jz .fail
-    mov [rtl_tx_buf_phys], rax
+    lea rdi, [rtl_tx_bufs]
+    mov [rdi + rbx * 8], rax
+    inc ebx
+    cmp ebx, NUM_TX_DESC
+    jb .alloc_tx_bufs
 
     mov rdi, [rtl_tx_ring_phys]
     mov dword [rdi + (NUM_TX_DESC - 1) * 16], DESC_EOR
@@ -285,15 +327,25 @@ rtl8169_driver_send:
 
 .free:
     mov rsi, r13
-    mov rdi, [rtl_tx_buf_phys]
+    lea rax, [rtl_tx_bufs]
+    mov rdi, [rax + rbx * 8]
     mov rcx, r12
     rep movsb
+    cmp r12d, 60                    ; pad to the Ethernet minimum
+    jae .sized
+    mov ecx, 60
+    sub ecx, r12d
+    xor eax, eax
+    rep stosb
+    mov r12d, 60
+.sized:
 
     mov rsi, [rtl_tx_ring_phys]
     mov rcx, rbx
     shl rcx, 4
     lea rdi, [rsi + rcx]
-    mov rax, [rtl_tx_buf_phys]
+    lea rax, [rtl_tx_bufs]
+    mov rax, [rax + rbx * 8]
     mov [rdi + 8], rax
     mov dword [rdi + 4], 0
     mov eax, r12d
@@ -343,7 +395,9 @@ rtl8169_driver_recv:
 
     mov eax, [rdi]
     mov edx, eax
-    and edx, 0x1FFF
+    and edx, 0x3FFF
+    test eax, RXDESC_ERROR
+    jnz .recycle
     cmp edx, 4
     jbe .recycle
     sub edx, 4
@@ -369,8 +423,8 @@ rtl8169_driver_recv:
     jne .rx_opts
     or edx, DESC_EOR
 .rx_opts:
-    mov [rdi], edx
     mov dword [rdi + 4], 0
+    mov [rdi], edx                  ; OWN last: hands the descriptor to the NIC
     inc ebx
     and ebx, NUM_RX_DESC - 1
     mov [rtl_rx_cur], ebx
@@ -401,12 +455,13 @@ rtl_mac db 0, 0, 0, 0, 0, 0
 
 msg_rtl_init db "Net: Realtek RTL8168/8111 Ethernet initializing...", 13, 10, 0
 msg_rtl_bar  db "Net: RTL MMIO BAR=0x", 0
-msg_rtl_ok   db "Net: RTL8169 link ready.", 13, 10, 0
+msg_rtl_nolink db "Net: RTL8169 has no link (cable?)."  , 13, 10, 0
+msg_rtl_ok   db "Net: RTL8169 ready.", 13, 10, 0
 msg_rtl_fail db "Net: RTL8169 init failed.", 13, 10, 0
 
 section .bss
 alignb 8
 rtl_rx_ring_phys resq 1
 rtl_tx_ring_phys resq 1
-rtl_tx_buf_phys resq 1
 rtl_rx_bufs resq NUM_RX_DESC
+rtl_tx_bufs resq NUM_TX_DESC

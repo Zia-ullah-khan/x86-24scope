@@ -15,6 +15,9 @@ extern fat32_read
 extern tcp_listen
 extern tcp_accept
 extern tcp_send
+extern tcp_send_header
+extern dhcp_poll
+extern tcp_poll
 extern tcp_recv
 extern tcp_close
 extern wifi_recv_packet
@@ -31,7 +34,6 @@ header_len       equ 73
 http_ok_type_len equ 31
 http_len_tag_len equ 18
 footer_len       equ 23
-http_404_len     equ 93
 
 http_server_start:
     push rbp
@@ -111,12 +113,12 @@ http_server_start:
     mov rcx, footer_len
     rep movsb
 
-    ; Send header
+    ; Queue header; it goes out together with the body
     mov rcx, [client_socket]
     lea rdx, [response_buffer]
     mov r8, rdi
     sub r8, rdx
-    call os_send
+    call tcp_send_header
 
     ; Send HTML body
     mov rcx, [client_socket]
@@ -155,6 +157,9 @@ os_accept:
 
 .loop:
     call con_heartbeat              ; Blink liveness indicator
+    call dhcp_poll                  ; Keep trying if boot got no lease
+    call tcp_poll                   ; Finish closing connections
+    xor ebx, ebx                    ; ebx = 1 if a packet was handled
 
     ; Perform network background poll
     lea rcx, [network_rx_buffer]
@@ -164,6 +169,7 @@ os_accept:
     lea rcx, [network_rx_buffer]
     mov rdx, rax
     call net_handle_packet
+    mov ebx, 1
 .no_rx:
     ; Try accepting connection on port 8091
     mov ecx, 8091
@@ -172,13 +178,15 @@ os_accept:
     test rax, rax
     jnz .found
 
-    ; Sleep 1ms to prevent high CPU pinning
+    ; Sleep 1ms to prevent high CPU pinning, but not while packets are queued
+    test ebx, ebx
+    jnz .loop
     mov rcx, 1
     call sleep_ms
     jmp .loop
 
 .found:
-    movzx rax, dword [client_socket_id]
+    mov eax, [client_socket_id]
     add rsp, 32
     pop rbx
     pop rbp
@@ -384,7 +392,7 @@ write_decimal:
     test rax, rax
     jnz .div
 .emit:
-    movzx rbx, ecx
+    mov ebx, ecx
 .out:
     dec rbx
     mov al, [rsi + rbx]
@@ -458,7 +466,7 @@ try_static:
     rep movsb
 
     ; Write File Size decimal
-    movzx rax, dword [file_size]
+    mov eax, [file_size]
     call write_decimal
 
     ; Write HTTP footer
@@ -471,7 +479,7 @@ try_static:
     lea rdx, [response_buffer]
     mov r8, rdi
     sub r8, rdx                     ; Header size
-    call os_send
+    call tcp_send_header
 
     ; 5. Read and Send File Data in chunks (up to 32KB)
     mov r12d, [file_cluster]
@@ -609,6 +617,7 @@ http_404 db "HTTP/1.1 404 Not Found", 13, 10
          db "Content-Length: 9", 13, 10
          db "Connection: close", 13, 10, 13, 10
          db "Not Found"
+http_404_len equ $ - http_404
 
 ctype_svg db "image/svg+xml", 0
 ctype_png db "image/png", 0

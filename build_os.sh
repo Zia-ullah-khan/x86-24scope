@@ -28,6 +28,7 @@ echo "Compiling Drivers..."
 nasm -f win64 os/drivers/console.asm -o build/console.obj
 nasm -f win64 os/drivers/font8x16.asm -o build/font8x16.obj
 nasm -f win64 os/drivers/serial.asm -o build/serial.obj
+nasm -f win64 os/drivers/kbd.asm -o build/kbd.obj
 nasm -f win64 os/drivers/apic.asm -o build/apic.obj
 nasm -f win64 os/drivers/timer.asm -o build/timer.obj
 nasm -f win64 os/drivers/pci.asm -o build/pci.obj
@@ -38,6 +39,10 @@ nasm -f win64 os/net/crypto.asm -o build/crypto.obj
 nasm -f win64 os/net/netdev.asm -o build/netdev.obj
 nasm -f win64 os/drivers/net/loopback.asm -o build/loopback.obj
 nasm -f win64 os/drivers/net/e1000.asm -o build/e1000.obj
+nasm -f win64 os/drivers/net/rtl8169.asm -o build/rtl8169.obj
+nasm -f win64 os/drivers/net/generic_eth.asm -o build/generic_eth.obj
+nasm -f win64 os/drivers/wifi/wifi_config.asm -o build/wifi_config.obj
+nasm -f win64 os/drivers/wifi/generic_wifi.asm -o build/generic_wifi.obj
 nasm -f win64 os/drivers/wifi/iwl_dev.asm -o build/iwl_dev.obj
 nasm -f win64 os/drivers/wifi/iwl_fw.asm -o build/iwl_fw.obj
 nasm -f win64 os/drivers/wifi/iwl_cmd.asm -o build/iwl_cmd.obj
@@ -87,7 +92,8 @@ $LINKER $LINKER_FLAGS \
     build/boot.obj build/kernel.obj build/gdt.obj build/idt.obj build/pmm.obj build/vmm.obj \
     build/console.obj build/font8x16.obj build/serial.obj build/apic.obj build/timer.obj \
     build/pci.obj build/acpi.obj build/disk.obj build/fat32.obj build/crypto.obj \
-    build/netdev.obj build/loopback.obj build/e1000.obj build/iwl_dev.obj build/iwl_fw.obj \
+    build/netdev.obj build/loopback.obj build/e1000.obj build/rtl8169.obj build/generic_eth.obj \
+    build/kbd.obj build/wifi_config.obj build/generic_wifi.obj build/iwl_dev.obj build/iwl_fw.obj \
     build/iwl_cmd.obj build/iwl_scan.obj build/iwl_connect.obj build/ieee80211.obj \
     build/arp.obj build/ip.obj build/udp.obj build/dhcp.obj build/tcp.obj build/http.obj \
     build/index.obj build/radar.obj build/tui.obj

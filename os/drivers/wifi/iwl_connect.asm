@@ -194,16 +194,14 @@ iwl_wifi_connect:
     call wifi_send_cmd
 .no_key:
 
-    mov rcx, 100
-    call sleep_ms
-
-    mov byte [iwl_assoc_flag], 1
+    ; What is missing here is the part that actually joins a network: 802.11
+    ; authentication/association and the WPA2 4-way handshake. The PTK above is
+    ; derived from all-zero nonces, so it can never match the access point.
+    ; Report failure instead of a link that cannot carry traffic.
     lea rcx, [msg_up]
     call con_puts
     lea rcx, [msg_up]
     call serial_puts
-    mov rax, 1
-    jmp .done
 
 .fail:
     mov byte [iwl_assoc_flag], 0
@@ -224,7 +222,7 @@ label_ptk db "Pairwise key expansion", 0
 msg_conn db "WiFi: Connecting to ", 0
 msg_nl db 13, 10, 0
 msg_pmk db "WiFi: Deriving WPA2 PMK (PBKDF2)...", 13, 10, 0
-msg_up db "WiFi: Station bind commands sent; link marked UP.", 13, 10, 0
+msg_up db "WiFi: joining a network is not implemented yet. Use wired Ethernet.", 13, 10, 0
 
 section .bss
 align 16

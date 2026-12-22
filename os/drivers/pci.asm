@@ -134,29 +134,45 @@ pci_enable_bus_master:
     pop rax
     ret
 
-; Read 64-bit BAR0 into RAX for current BDF
-pci_read_bar0:
+; Find the first memory-mapped BAR of the current BDF (r12/r13/r14) -> RAX.
+; I/O BARs are skipped: Realtek NICs put an I/O window in BAR0 and their
+; registers in BAR1/BAR2. RAX = 0 if the device has no memory BAR.
+pci_read_mmio_bar:
+    push rbx
+    push rsi
+    mov esi, 0x10
+.next:
     mov rcx, r12
     mov rdx, r13
     mov r8, r14
-    mov r9, 0x10
+    mov r9, rsi
     call pci_read_config
+    mov ebx, eax
+    test ebx, 1
+    jnz .skip                       ; I/O space
+    mov eax, ebx
+    and eax, 0xFFFFFFF0
+    jz .skip                        ; unimplemented
+    and ebx, 0x06
+    cmp ebx, 0x04                   ; 64-bit BAR: next register is the high half
+    jne .done
     mov ebx, eax
     mov rcx, r12
     mov rdx, r13
     mov r8, r14
-    mov r9, 0x14
+    lea r9, [rsi + 4]
     call pci_read_config
-    ; If 32-bit BAR (bit 2 of low == 0 for type), high may be unused
-    mov edx, ebx
-    and edx, 0xFFFFFFF0
-    test ebx, 0x04                  ; 64-bit BAR?
-    jz .bar32
     shl rax, 32
-    or rax, rdx
-    ret
-.bar32:
-    mov eax, edx
+    or rax, rbx
+    jmp .done
+.skip:
+    add esi, 4
+    cmp esi, 0x24
+    jbe .next
+    xor eax, eax
+.done:
+    pop rsi
+    pop rbx
     ret
 
 pci_init:
@@ -253,29 +269,19 @@ pci_init:
     mov eax, NETDEV_GENERIC_WIFI
     jmp .have_type
 .eth_unknown:
-    ; Unknown Ethernet PCI ID — pick driver by vendor
-    mov rcx, r12
-    mov rdx, r13
-    mov r8, r14
-    mov r9, 0
-    call pci_read_config
-    cmp ax, 0x10EC
-    jne .eth_intel
-    mov eax, NETDEV_RTL8169
-    jmp .have_type
-.eth_intel:
-    cmp ax, 0x8086
-    jne .eth_unsupported
-    mov eax, NETDEV_E1000
-    jmp .have_type
-.eth_unsupported:
+    ; Only drive chips we know: other Ethernet parts (Intel I210/I225/I226,
+    ; Realtek RTL8125, ...) have different register layouts.
     lea rcx, [msg_eth_unsup]
     call con_puts
-    lea rcx, [msg_eth_unsup]
-    call serial_puts
-    movzx ecx, ax
+    mov ecx, r15d
     call con_put_hex
     call con_newline
+    lea rcx, [msg_eth_unsup]
+    call serial_puts
+    mov ecx, r15d
+    call serial_put_hex
+    lea rcx, [pci_newline]
+    call serial_puts
     jmp .next_func
 
 .have_type:
@@ -293,7 +299,7 @@ pci_init:
 .claim:
     mov [netdev_type], eax
     call pci_enable_bus_master
-    call pci_read_bar0
+    call pci_read_mmio_bar
     mov [netdev_bar], rax
 
     mov eax, r12d
@@ -426,40 +432,67 @@ net_device_table:
     dd 0x100F8086, NETDEV_E1000     ; 82545EM
     dd 0x10D38086, NETDEV_E1000     ; 82574L
     dd 0x10F58086, NETDEV_E1000     ; 82567LM
-    dd 0x15038086, NETDEV_E1000     ; 82579LM
+    dd 0x15028086, NETDEV_E1000     ; 82579LM
+    dd 0x15038086, NETDEV_E1000     ; 82579V
     dd 0x153A8086, NETDEV_E1000     ; I217-LM
     dd 0x153B8086, NETDEV_E1000     ; I217-V
-    dd 0x15A08086, NETDEV_E1000     ; I218-LM
-    dd 0x15A18086, NETDEV_E1000     ; I218-V
-    dd 0x15A28086, NETDEV_E1000     ; I218-LM
-    dd 0x15A38086, NETDEV_E1000     ; I218-V
-    dd 0x15B78086, NETDEV_E1000     ; I219-LM
-    dd 0x15B88086, NETDEV_E1000     ; I219-V
-    dd 0x15D68086, NETDEV_E1000     ; I219-V
-    dd 0x15D78086, NETDEV_E1000     ; I219-LM
-    dd 0x15D88086, NETDEV_E1000     ; I219-LM9
-    dd 0x0D4C8086, NETDEV_E1000     ; I219-LM11 (CML)
-    dd 0x0D4D8086, NETDEV_E1000     ; I219-V11 (CML)
-    dd 0x0D4E8086, NETDEV_E1000     ; I219-LM10 (CML / 400-series)
-    dd 0x0D4F8086, NETDEV_E1000     ; I219-V10 (CML)
+    dd 0x155A8086, NETDEV_E1000     ; I218-LM
+    dd 0x15598086, NETDEV_E1000     ; I218-V
+    dd 0x15A08086, NETDEV_E1000     ; I218-LM2
+    dd 0x15A18086, NETDEV_E1000     ; I218-V2
+    dd 0x15A28086, NETDEV_E1000     ; I218-LM3
+    dd 0x15A38086, NETDEV_E1000     ; I218-V3
+    dd 0x156F8086, NETDEV_E1000     ; I219-LM
+    dd 0x15708086, NETDEV_E1000     ; I219-V
+    dd 0x15B78086, NETDEV_E1000     ; I219-LM2
+    dd 0x15B88086, NETDEV_E1000     ; I219-V2
+    dd 0x15B98086, NETDEV_E1000     ; I219-LM3
+    dd 0x15D78086, NETDEV_E1000     ; I219-LM4
+    dd 0x15D88086, NETDEV_E1000     ; I219-V4
+    dd 0x15E38086, NETDEV_E1000     ; I219-LM5
+    dd 0x15D68086, NETDEV_E1000     ; I219-V5
+    dd 0x15BD8086, NETDEV_E1000     ; I219-LM6
+    dd 0x15BE8086, NETDEV_E1000     ; I219-V6
+    dd 0x15BB8086, NETDEV_E1000     ; I219-LM7
+    dd 0x15BC8086, NETDEV_E1000     ; I219-V7
+    dd 0x15DF8086, NETDEV_E1000     ; I219-LM8
+    dd 0x15E08086, NETDEV_E1000     ; I219-V8
+    dd 0x15E18086, NETDEV_E1000     ; I219-LM9
+    dd 0x15E28086, NETDEV_E1000     ; I219-V9
+    dd 0x0D4E8086, NETDEV_E1000     ; I219-LM10
+    dd 0x0D4F8086, NETDEV_E1000     ; I219-V10
+    dd 0x0D4C8086, NETDEV_E1000     ; I219-LM11
+    dd 0x0D4D8086, NETDEV_E1000     ; I219-V11
     dd 0x0D538086, NETDEV_E1000     ; I219-LM12
     dd 0x0D558086, NETDEV_E1000     ; I219-V12
-    dd 0x0DC58086, NETDEV_E1000     ; I219-LM (ADL)
-    dd 0x0DC68086, NETDEV_E1000     ; I219-V (ADL)
-    dd 0x0DC78086, NETDEV_E1000     ; I219-LM
-    dd 0x0DC88086, NETDEV_E1000     ; I219-V
-    dd 0x15F28086, NETDEV_E1000     ; I225-LM
-    dd 0x15F38086, NETDEV_E1000     ; I225-V
-    dd 0x15F48086, NETDEV_E1000     ; I225-IT
-    dd 0x15F58086, NETDEV_E1000     ; I225-K
-    dd 0x125B8086, NETDEV_E1000     ; I226-V
-    dd 0x125C8086, NETDEV_E1000     ; I226-LM
+    dd 0x15FB8086, NETDEV_E1000     ; I219-LM13
+    dd 0x15FC8086, NETDEV_E1000     ; I219-V13
+    dd 0x15F98086, NETDEV_E1000     ; I219-LM14
+    dd 0x15FA8086, NETDEV_E1000     ; I219-V14
+    dd 0x15F48086, NETDEV_E1000     ; I219-LM15
+    dd 0x15F58086, NETDEV_E1000     ; I219-V15
+    dd 0x1A1E8086, NETDEV_E1000     ; I219-LM16
+    dd 0x1A1F8086, NETDEV_E1000     ; I219-V16
+    dd 0x1A1C8086, NETDEV_E1000     ; I219-LM17
+    dd 0x1A1D8086, NETDEV_E1000     ; I219-V17
+    dd 0x550A8086, NETDEV_E1000     ; I219-LM18
+    dd 0x550B8086, NETDEV_E1000     ; I219-V18
+    dd 0x550C8086, NETDEV_E1000     ; I219-LM19
+    dd 0x550D8086, NETDEV_E1000     ; I219-V19
+    dd 0x550E8086, NETDEV_E1000     ; I219-LM20
+    dd 0x550F8086, NETDEV_E1000     ; I219-V20
+    dd 0x55108086, NETDEV_E1000     ; I219-LM21
+    dd 0x55118086, NETDEV_E1000     ; I219-V21
+    dd 0x0DC78086, NETDEV_E1000     ; I219-LM22
+    dd 0x0DC88086, NETDEV_E1000     ; I219-V22
+    dd 0x0DC58086, NETDEV_E1000     ; I219-LM23
+    dd 0x0DC68086, NETDEV_E1000     ; I219-V23
     ; --- Realtek RTL8168 / 8111 / 8169 ---
     dd 0x816810EC, NETDEV_RTL8169   ; RTL8168/8111
     dd 0x816110EC, NETDEV_RTL8169   ; RTL8161
     dd 0x816910EC, NETDEV_RTL8169   ; RTL8169
     dd 0x813610EC, NETDEV_RTL8169   ; RTL8136
-    dd 0x250210EC, NETDEV_RTL8169   ; RTL8125 (best-effort same path)
+    dd 0x816710EC, NETDEV_RTL8169   ; RTL8169SC
     ; --- Virtio-net ---
     dd 0x10001AF4, NETDEV_VIRTIO    ; legacy virtio-net
     dd 0x10411AF4, NETDEV_VIRTIO    ; modern virtio-net
@@ -497,6 +530,6 @@ msg_net_found db "PCI: Network device claimed, driver type 0x", 0
 msg_net_missing db "PCI: No supported network device found (will use loopback).", 13, 10, 0
 msg_eth_claimed db "PCI: Ethernet NIC selected (will try DHCP on cable/link).", 13, 10, 0
 msg_wifi_only db "PCI: Only WiFi found - no PCI Ethernet. Use USB-Ethernet (Realtek/Intel) or a dock.", 13, 10, 0
-msg_eth_unsup db "PCI: Unsupported Ethernet vendor 0x", 0
+msg_eth_unsup db "PCI: No driver for Ethernet device:vendor 0x", 0
 msg_pci_done db "PCI: Bus scan complete.", 13, 10, 0
 pci_newline db 13, 10, 0

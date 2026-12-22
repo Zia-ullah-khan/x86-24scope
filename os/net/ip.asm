@@ -13,6 +13,8 @@ global ip_get_checksum
 extern eth_send_packet
 extern arp_resolve
 extern dhcp_get_our_ip
+extern dhcp_get_gateway_ip
+extern dhcp_get_subnet_mask
 extern udp_handle_packet
 extern tcp_handle_packet
 extern con_puts
@@ -83,7 +85,10 @@ ip_handle_packet:
     movzx eax, word [rsi + IP_TOT_LEN]
     xchg al, ah                     ; Convert big endian to little endian
     movzx r9d, ax
+    cmp r9, r12                     ; claims more bytes than were received
+    ja .done
     sub r9d, ebx                    ; r9d = Payload size (Total - Header)
+    jb .done
 
     ; Calculate start of payload
     lea rcx, [rsi + rbx]            ; rcx = start of payload
@@ -210,8 +215,19 @@ ip_send:
     cmp r12d, 0xFFFFFFFF            ; Broadcast
     je .use_broadcast
 
-    ; Resolve MAC address via ARP
+    ; Hosts outside our subnet are reached through the gateway
+    call dhcp_get_our_ip
+    mov ecx, eax
+    xor ecx, r12d
+    call dhcp_get_subnet_mask
+    test ecx, eax
     mov ecx, r12d
+    jz .next_hop                    ; same subnet
+    call dhcp_get_gateway_ip
+    test eax, eax
+    cmovnz ecx, eax
+.next_hop:
+    ; Resolve MAC address via ARP
     call arp_resolve
     test rax, rax
     jnz .arp_ok
@@ -287,10 +303,6 @@ ip_send:
     lea r8, [rsp + 0]               ; Payload
     mov r9, r15
     add r9, 20                      ; Size = Header + Payload
-    push rcx
-    lea rcx, [msg_ip_tx]
-    call serial_puts
-    pop rcx
     call eth_send_packet
     
     mov rax, 1                      ; Success
@@ -362,7 +374,6 @@ ip_get_checksum:
 
 section .data
 msg_arp_fail db "ARP-FAIL", 13, 10, 0
-msg_ip_tx db "IP-TX", 13, 10, 0
 align 8
 ip_broadcast_mac db 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 ip_id_counter dw 0

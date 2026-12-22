@@ -292,6 +292,8 @@ con_putchar:
     je .handle_nl
     cmp cl, 13                      ; '\r'
     je .handle_cr
+    cmp cl, 8                       ; backspace
+    je .handle_bs
     cmp cl, 9                       ; '\t'
     je .handle_tab
     jmp .draw_char
@@ -302,6 +304,12 @@ con_putchar:
 
 .handle_cr:
     mov dword [cursor_x], 0
+    jmp .done
+
+.handle_bs:
+    cmp dword [cursor_x], 0
+    je .done
+    dec dword [cursor_x]
     jmp .done
 
 .handle_tab:

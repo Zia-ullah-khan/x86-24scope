@@ -45,6 +45,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
+echo Copying maps and plane icons to %USB%\
+xcopy /E /I /Y /Q "frontend\static" "%USB%\." >nul
+if errorlevel 1 (
+    echo ERROR: copying frontend\static failed. Is there 200 MB free on the USB?
+    exit /b 1
+)
+
 echo Copying WiFi firmware to %USB%\EFI\FIRMWARE\
 mkdir "%USB%\EFI\FIRMWARE" 2>nul
 if exist "firmware\*" (

@@ -8,6 +8,7 @@ section .text
 
 global acpi_init
 global acpi_find_table
+global irq0_pin_override
 
 extern con_puts
 extern con_put_hex
@@ -266,19 +267,25 @@ parse_madt:
     push rsi
     
     mov rbx, rax                    ; rbx = MADT base
-    mov ecx, [rbx + 4]              ; MADT length
-    sub ecx, 44                     ; Subtract header (36) + LAPIC fields (8)
+    mov edi, [rbx + 4]              ; edi = bytes left (printing clobbers rcx/rdx)
+    sub edi, 44                     ; Subtract header (36) + LAPIC fields (8)
     lea rsi, [rbx + 44]             ; rsi = start of MADT entry structures
 
 .loop:
-    cmp ecx, 0
-    jle .done
+    cmp edi, 2
+    jl .done
 
     movzx eax, byte [rsi]           ; Type
     movzx edx, byte [rsi + 1]       ; Length
+    cmp edx, 2                      ; malformed: would never advance
+    jb .done
 
     cmp al, 1                       ; I/O APIC structure
     jne .check_override
+
+    ; Only the I/O APIC that handles the legacy IRQs (interrupt base 0)
+    cmp dword [rsi + 8], 0
+    jne .next_entry
 
     ; Found I/O APIC!
     ; Offset 4: 32-bit physical address of I/O APIC
@@ -323,8 +330,9 @@ parse_madt:
     mov [irq0_pin_override], r10d
 
 .next_entry:
+    movzx edx, byte [rsi + 1]       ; Length again
     add rsi, rdx                    ; Move to next entry (add length)
-    sub ecx, edx                    ; Subtract length from remaining
+    sub edi, edx                    ; Subtract length from remaining
     jmp .loop
 
 .done:

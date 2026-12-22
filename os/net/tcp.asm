@@ -1,5 +1,9 @@
 ; ==============================================================================
-; x86-24scope OS - Lightweight TCP Engine
+; x86-24scope OS - Lightweight TCP Engine (server side)
+;
+; Single-threaded and polled. tcp_send blocks until the peer has acknowledged
+; everything, so the caller's buffer doubles as the retransmit queue
+; (go-back-N). Only in-order data is accepted; the peer resends the rest.
 ; ==============================================================================
 bits 64
 default rel
@@ -10,26 +14,30 @@ global tcp_init
 global tcp_listen
 global tcp_accept
 global tcp_send
+global tcp_send_header
 global tcp_recv
 global tcp_close
 global tcp_handle_packet
+global tcp_poll
 
 extern ip_send
 extern ip_get_checksum
 extern dhcp_get_our_ip
-extern con_puts
-extern con_put_hex
-extern con_newline
 extern serial_puts
-extern serial_put_hex
+extern pmm_alloc_page
+extern wifi_recv_packet
+extern net_handle_packet
+extern get_ticks
+extern sleep_ms
 
 ; TCP Socket States
 TCP_STATE_CLOSED        equ 0
 TCP_STATE_LISTEN        equ 1
 TCP_STATE_SYN_RECEIVED  equ 2
 TCP_STATE_ESTABLISHED   equ 3
-TCP_STATE_CLOSE_WAIT    equ 4
-TCP_STATE_LAST_ACK      equ 5
+TCP_STATE_CLOSE_WAIT    equ 4           ; peer sent FIN, we may still send
+TCP_STATE_RESET         equ 5           ; peer sent RST, app has not closed yet
+TCP_STATE_FIN_SENT      equ 6           ; app closed, waiting for our FIN to be acknowledged
 
 ; TCP flags
 TCP_FLAG_FIN            equ 0x01
@@ -38,141 +46,121 @@ TCP_FLAG_RST            equ 0x04
 TCP_FLAG_PSH            equ 0x08
 TCP_FLAG_ACK            equ 0x10
 
-; Socket structure definition (64 bytes per socket, 8 sockets total)
-; Offset 0:   State (1 byte)
-; Offset 2:   Local Port (2 bytes)
-; Offset 4:   Remote Port (2 bytes)
-; Offset 8:   Remote IP (4 bytes)
-; Offset 12:  Local Seq (4 bytes)
-; Offset 16:  Remote Seq (4 bytes)
-; Offset 24:  Recv Page Base Address (8 bytes)
-; Offset 32:  Recv Buf Write Pointer (4 bytes)
-; Offset 36:  Recv Buf Read Pointer (4 bytes)
+; Socket structure
+S_STATE     equ 0           ; byte
+S_ACCEPTED  equ 1           ; byte: owned by the application
+S_LPORT     equ 2           ; word
+S_RPORT     equ 4           ; word
+S_RIP       equ 8           ; dword
+S_SND_NXT   equ 12          ; dword: next sequence number to send
+S_RCV_NXT   equ 16          ; dword: next sequence number expected
+S_RXBUF     equ 24          ; qword: receive page
+S_RXW       equ 32          ; dword: receive write offset
+S_RXR       equ 36          ; dword: receive read offset
+S_SND_UNA   equ 40          ; dword: oldest unacknowledged sequence number
+S_SND_WND   equ 44          ; dword: peer's receive window
+S_TICK      equ 48          ; qword: last activity
+S_DUPACKS   equ 56          ; dword: repeated ACKs, i.e. a segment went missing
+S_TRIES     equ 60          ; byte: FIN retransmissions left
 
-MAX_SOCKETS equ 8
-SOCKET_SIZE equ 64
-TCP_MSS     equ 1400                ; keep under Ethernet MTU / ip_send buffer
+MAX_SOCKETS     equ 32
+SOCKET_SIZE     equ 64
+RXBUF_SIZE      equ 4096
+TCP_MSS         equ 1400                ; keep under Ethernet MTU / ip_send buffer
+TCP_MAX_FLIGHT  equ 16 * TCP_MSS
+TCP_RTO_MS      equ 300
+TCP_MAX_RETRY   equ 17              ; about 5 seconds
 
 tcp_init:
     push rdi
-    push rcx
-    push rax
-
-    ; Clear Socket Table
     lea rdi, [tcp_sockets]
-    mov rcx, MAX_SOCKETS * SOCKET_SIZE
-    xor rax, rax
+    mov ecx, MAX_SOCKETS * SOCKET_SIZE
+    xor eax, eax
     rep stosb
-
-    pop rax
-    pop rcx
     pop rdi
     ret
 
-; Start listening on a local port
-; RCX = Port
+; ECX = socket id -> RAX = socket pointer
+tcp_sock_ptr:
+    mov eax, ecx
+    shl eax, 6
+    lea rdx, [tcp_sockets]
+    add rax, rdx
+    ret
+
+; -> RAX = a CLOSED socket or 0
+tcp_find_free:
+    lea rax, [tcp_sockets]
+    mov ecx, MAX_SOCKETS
+.next:
+    cmp byte [rax + S_STATE], TCP_STATE_CLOSED
+    je .done
+    add rax, SOCKET_SIZE
+    dec ecx
+    jnz .next
+    xor eax, eax
+.done:
+    ret
+
+; Start listening on a local port. RCX = Port. RAX = 1 ok
 tcp_listen:
     push rbx
-    push r12
-    mov r12, rcx                    ; preserve port (rcx is reused below)
-
-    ; Find free socket
-    lea rbx, [tcp_sockets]
-    xor rdx, rdx
-.loop:
-    cmp rdx, MAX_SOCKETS
-    jae .fail
-
-    mov rcx, rdx
-    shl rcx, 6                      ; rcx = rdx * 64
-    mov al, [rbx + rcx + 0]
-    cmp al, TCP_STATE_CLOSED
-    je .found
-
-    inc rdx
-    jmp .loop
-
-.found:
-    mov r8, rdx
-    imul r8, SOCKET_SIZE
-    add rbx, r8
-
-    mov byte [rbx + 0], TCP_STATE_LISTEN
-    mov [rbx + 2], r12w             ; Save port
-
-    ; Allocate page for receive buffer
-    extern pmm_alloc_page
-    call pmm_alloc_page
-    mov [rbx + 24], rax             ; Save page address
-    mov dword [rbx + 32], 0         ; Write ptr
-    mov dword [rbx + 36], 0         ; Read ptr
-
-    mov rax, 1                      ; Success
-    jmp .done
-
-.fail:
-    xor rax, rax                    ; Error
-
+    mov ebx, ecx
+    call tcp_find_free
+    test rax, rax
+    jz .done
+    mov [rax + S_LPORT], bx
+    mov byte [rax + S_STATE], TCP_STATE_LISTEN
+    mov eax, 1
 .done:
-    pop r12
     pop rbx
     ret
 
-; Accept a connection on a listening port
-; RCX = Port
-; RDX = Output Socket ID pointer
-; Returns RAX = 1 if accepted, 0 if no connection
+; Accept a connection that already has request data waiting. Browsers open
+; spare connections and leave them silent; handing those out would block the
+; server on a request that never comes.
+; RCX = Port, RDX = Output Socket ID pointer. RAX = 1 if accepted
 tcp_accept:
-    push rbx
-    lea rbx, [tcp_sockets]
-    xor r8, r8
-
-.loop:
-    cmp r8, MAX_SOCKETS
-    jae .not_found
-
-    mov r9, r8
-    imul r9, SOCKET_SIZE
-    lea r9, [rbx + r9]
-
-    ; Check if state is ESTABLISHED and local port matches
-    mov al, [r9 + 0]
-    cmp al, TCP_STATE_ESTABLISHED
-    jne .next
-
-    movzx eax, word [r9 + 2]
-    cmp ax, cx
-    jne .next
-
-    ; Check if already accepted/processed (we can use a flag at offset 1 of socket)
-    mov al, [r9 + 1]
-    cmp al, 1                       ; 1 = already accepted
-    je .next
-
-    ; Mark as accepted
-    mov byte [r9 + 1], 1
-    
-    ; Return socket ID
-    mov [rdx], r8d
-    mov rax, 1
-    jmp .done
-
+    lea r9, [tcp_sockets]
+    xor r8d, r8d
 .next:
-    inc r8
-    jmp .loop
-
-.not_found:
-    xor rax, rax
-
-.done:
-    pop rbx
+    mov al, [r9 + S_STATE]
+    cmp al, TCP_STATE_ESTABLISHED
+    je .candidate
+    cmp al, TCP_STATE_CLOSE_WAIT
+    jne .skip
+.candidate:
+    cmp byte [r9 + S_ACCEPTED], 0
+    jne .skip
+    cmp [r9 + S_LPORT], cx
+    jne .skip
+    mov eax, [r9 + S_RXW]
+    cmp eax, [r9 + S_RXR]
+    je .skip
+    mov byte [r9 + S_ACCEPTED], 1
+    mov [rdx], r8d
+    mov eax, 1
+    ret
+.skip:
+    add r9, SOCKET_SIZE
+    inc r8d
+    cmp r8d, MAX_SOCKETS
+    jb .next
+    xor eax, eax
     ret
 
-; Send data over an established socket
-; RCX = Socket ID
-; RDX = Buffer pointer
-; R8  = Length
-; Segments into TCP_MSS chunks so IP/Ethernet stay under MTU.
+; Hold back a response header so it shares segments with the body: the next
+; tcp_send (or tcp_close) sends it first. The buffer must stay valid until then.
+; RCX = Socket ID, RDX = Buffer, R8 = Length
+tcp_send_header:
+    mov [hdr_sock], ecx
+    mov [hdr_ptr], rdx
+    mov [hdr_len], r8
+    ret
+
+; Send data and wait until the peer has acknowledged all of it.
+; RCX = Socket ID, RDX = Buffer pointer, R8 = Length
+; RAX = body bytes sent, 0 on error
 tcp_send:
     push rbp
     mov rbp, rsp
@@ -183,94 +171,163 @@ tcp_send:
     push r13
     push r14
     push r15
-    sub rsp, 2048                   ; one TCP segment (header + MSS)
+    sub rsp, 88
+%define L_BODY  qword [rbp - 72]
+%define L_BLEN  qword [rbp - 80]
+%define L_HDR   qword [rbp - 88]
+%define L_HLEN  qword [rbp - 96]
+%define L_TIMER qword [rbp - 104]
+%define L_UNA   dword [rbp - 112]
+%define L_RETRY dword [rbp - 116]
 
-    mov r12d, ecx                   ; Socket ID
-    mov r13, rdx                    ; Buffer
-    mov r14, r8                     ; Remaining length
-    xor r15, r15                    ; Total sent
+    mov L_BODY, rdx
+    mov L_BLEN, r8
+    mov L_HDR, 0
+    mov L_HLEN, 0
+    cmp ecx, [hdr_sock]
+    jne .no_header
+    mov rax, [hdr_ptr]
+    mov L_HDR, rax
+    mov rax, [hdr_len]
+    mov L_HLEN, rax
+    mov dword [hdr_sock], -1
+.no_header:
+    call tcp_sock_ptr
+    mov rbx, rax                    ; RBX = socket
+    mov r14, L_HLEN
+    add r14, L_BLEN                 ; R14 = total length
+    mov r13d, [rbx + S_SND_NXT]     ; R13D = first sequence number
+    xor r12d, r12d                  ; R12 = offset of next byte to transmit
+    mov L_UNA, r13d
+    mov L_RETRY, 0
+    call get_ticks
+    mov L_TIMER, rax
 
-    lea rbx, [tcp_sockets]
-    mov r8, r12
-    imul r8, SOCKET_SIZE
-    add rbx, r8                     ; rbx = socket pointer
-
-    mov al, [rbx + 0]
+.loop:
+    mov al, [rbx + S_STATE]
     cmp al, TCP_STATE_ESTABLISHED
+    je .open
+    cmp al, TCP_STATE_CLOSE_WAIT
     jne .error
+.open:
+    ; Progress?
+    mov eax, [rbx + S_SND_UNA]
+    cmp eax, L_UNA
+    je .no_progress
+    mov L_UNA, eax
+    mov L_RETRY, 0
+    mov dword [rbx + S_DUPACKS], 0
+    call get_ticks
+    mov L_TIMER, rax
+.no_progress:
+    mov r15d, L_UNA
+    sub r15d, r13d                  ; R15 = acknowledged bytes
+    cmp r15, r14
+    jae .success
+    cmp r12, r15                    ; an old timeout may have rewound too far
+    jae .have_offset
+    mov r12, r15
+.have_offset:
+    ; Three repeated ACKs: resend from the gap now instead of timing out.
+    ; Once per gap; the counter restarts when the peer makes progress.
+    cmp dword [rbx + S_DUPACKS], 3
+    jl .no_gap
+    mov dword [rbx + S_DUPACKS], -1000
+    mov r12, r15
+    call get_ticks
+    mov L_TIMER, rax
+.no_gap:
+    cmp r12, r14
+    je .poll                        ; all sent, waiting for ACKs
 
-    test r14, r14
-    jz .success
+    ; Segment size = min(MSS, remaining), and it must fit the window whole
+    ; unless nothing is in flight
+    mov rcx, r14
+    sub rcx, r12
+    mov eax, TCP_MSS
+    cmp rcx, rax
+    cmova rcx, rax
+    mov r8, r12
+    sub r8, r15                     ; in flight
+    mov eax, [rbx + S_SND_WND]
+    mov edx, TCP_MAX_FLIGHT
+    cmp eax, edx
+    cmova eax, edx
+    sub rax, r8                     ; usable window
+    jle .poll
+    cmp rcx, rax
+    jbe .transmit
+    test r8, r8
+    jnz .poll
+    mov rcx, rax
+.transmit:
+    mov rdi, rcx
+    call .segment
+    add r12, rdi
+    lea eax, [r13d + r12d]
+    mov ecx, eax
+    sub ecx, [rbx + S_SND_NXT]
+    jle .poll                       ; retransmission: SND_NXT already past it
+    mov [rbx + S_SND_NXT], eax
 
-.chunk_loop:
-    mov rax, r14
-    cmp rax, TCP_MSS
-    jbe .chunk_size
-    mov rax, TCP_MSS
-.chunk_size:
-    mov r12, rax                    ; r12 = this chunk length
+.poll:
+    lea rcx, [tcp_rx_buf]
+    call wifi_recv_packet
+    test rax, rax
+    jz .idle
+    lea rcx, [tcp_rx_buf]
+    mov rdx, rax
+    call net_handle_packet
+    jmp .loop
+.idle:
+    call get_ticks
+    sub rax, L_TIMER
+    cmp rax, TCP_RTO_MS
+    jae .timeout
+    ; Keep transmitting while there is room; sleep only when blocked
+    cmp r12, r14
+    je .nap
+    mov eax, r12d
+    sub eax, r15d
+    add eax, TCP_MSS
+    cmp eax, TCP_MAX_FLIGHT
+    ja .nap
+    cmp eax, [rbx + S_SND_WND]
+    jbe .loop
+.nap:
+    mov rcx, 1
+    call sleep_ms
+    jmp .loop
 
-    lea rdi, [rsp + 0]
+.timeout:
+    inc L_RETRY
+    cmp L_RETRY, TCP_MAX_RETRY
+    ja .give_up
+    call get_ticks
+    mov L_TIMER, rax
+    mov r12, r15                    ; go back to the first unacknowledged byte
+    cmp dword [rbx + S_SND_WND], 0
+    jne .loop
+    mov edi, 1                      ; window probe
+    call .segment
+    mov eax, [rbx + S_SND_NXT]
+    sub eax, r13d
+    cmp rax, r15
+    jne .loop
+    inc dword [rbx + S_SND_NXT]
+    jmp .loop
 
-    mov ax, [rbx + 2]
-    xchg al, ah
-    mov [rdi + 0], ax
-
-    mov ax, [rbx + 4]
-    xchg al, ah
-    mov [rdi + 2], ax
-
-    mov eax, [rbx + 12]
-    bswap eax
-    mov [rdi + 4], eax
-
-    mov eax, [rbx + 16]
-    bswap eax
-    mov [rdi + 8], eax
-
-    mov byte [rdi + 12], 0x50
-    mov byte [rdi + 13], TCP_FLAG_ACK | TCP_FLAG_PSH
-    mov word [rdi + 14], 0x0020
-    mov word [rdi + 16], 0
-    mov word [rdi + 18], 0
-
-    lea rdi, [rsp + 20]
-    mov rsi, r13
-    mov rcx, r12
-    rep movsb
-
-    lea rcx, [rsp + 0]
-    mov rdx, r12
-    add rdx, 20
-    mov r8d, [rbx + 8]
-    call tcp_calculate_checksum
-    mov [rsp + 16], ax
-
-    mov ecx, [rbx + 8]
-    mov edx, 6
-    lea r8, [rsp + 0]
-    mov r9, r12
-    add r9, 20
-    call ip_send
-
-    mov eax, [rbx + 12]
-    add eax, r12d
-    mov [rbx + 12], eax
-
-    add r13, r12
-    add r15, r12
-    sub r14, r12
-    jnz .chunk_loop
-
-.success:
-    mov rax, r15
-    jmp .done
-
+.give_up:
+    lea rcx, [msg_tcp_timeout]
+    call serial_puts
+    mov byte [rbx + S_STATE], TCP_STATE_RESET
 .error:
-    xor rax, rax
-
+    xor eax, eax
+    jmp .done
+.success:
+    mov rax, L_BLEN
 .done:
-    add rsp, 2048
+    lea rsp, [rbp - 56]
     pop r15
     pop r14
     pop r13
@@ -281,150 +338,146 @@ tcp_send:
     pop rbp
     ret
 
+; Transmit RDI bytes starting at stream offset R12, gathering header and body.
+; Shares tcp_send's frame through RBP; keeps RBX, RDI, R12-R15.
+.segment:
+    push rdi
+    push rdi
+    sub rsp, 1456
+    mov rdx, rdi                    ; bytes left to gather
+    lea rdi, [rsp + 20]
+    mov r8, r12                     ; stream offset
+    mov rax, L_HLEN
+    sub rax, r8
+    jbe .from_body
+    cmp rax, rdx
+    cmova rax, rdx                  ; bytes taken from the header
+    mov rsi, L_HDR
+    add rsi, r8
+    mov rcx, rax
+    rep movsb
+    add r8, rax
+    sub rdx, rax
+.from_body:
+    mov rsi, L_BODY
+    add rsi, r8
+    sub rsi, L_HLEN
+    mov rcx, rdx
+    rep movsb
+
+    mov rcx, rbx
+    mov edx, TCP_FLAG_ACK | TCP_FLAG_PSH
+    lea r8d, [r13d + r12d]          ; sequence number
+    lea r9, [rsp]
+    mov rax, [rsp + 1456]           ; payload length
+    call tcp_emit
+    add rsp, 1456
+    pop rdi
+    pop rdi
+    ret
+
 ; Read from socket receive buffer
-; RCX = Socket ID
-; RDX = Destination buffer
-; R8  = Max length
+; RCX = Socket ID, RDX = Destination buffer, R8 = Max length. RAX = bytes read
 tcp_recv:
     push rbx
     push rsi
     push rdi
-    push r12
-
-    mov rdi, rdx                    ; preserve destination buffer
-    mov r12, r8                     ; preserve max length
-
-    lea rbx, [tcp_sockets]
-    imul rcx, SOCKET_SIZE
-    add rbx, rcx                    ; rbx = socket
-
-    mov rsi, [rbx + 24]             ; Page base
-    test rsi, rsi
-    jz .empty
-
-    mov eax, [rbx + 32]             ; Write pointer
-    mov ecx, [rbx + 36]             ; Read pointer
-
-    cmp ecx, eax
-    je .empty
-
-    ; Bytes available
-    mov r8d, eax
-    sub r8d, ecx
-    cmp r8, r12
-    jbe .copy_size
-    mov r8, r12                     ; clamp to caller max
-
-.copy_size:
-    ; Copy to destination
-    lea rsi, [rsi + rcx]            ; Source pointer
-    mov rcx, r8                     ; Count
+    mov rdi, rdx
+    call tcp_sock_ptr
+    mov rbx, rax
+    mov eax, [rbx + S_RXW]
+    sub eax, [rbx + S_RXR]
+    jz .done
+    cmp rax, r8
+    cmova rax, r8
+    mov esi, [rbx + S_RXR]
+    add [rbx + S_RXR], eax
+    add rsi, [rbx + S_RXBUF]
+    mov ecx, eax
     rep movsb
-
-    ; Advance read pointer by bytes copied
-    mov ecx, [rbx + 36]
-    add ecx, r8d
-    mov [rbx + 36], ecx
-
-    mov rax, r8                     ; Return size read
-    jmp .done
-
-.empty:
-    xor rax, rax
-
+    mov ecx, [rbx + S_RXR]
+    cmp ecx, [rbx + S_RXW]
+    jne .done
+    mov dword [rbx + S_RXR], 0      ; drained: reuse the buffer from the start
+    mov dword [rbx + S_RXW], 0
 .done:
-    pop r12
     pop rdi
     pop rsi
     pop rbx
     ret
 
-; Close connection
-; RCX = Socket ID
+; Close connection. RCX = Socket ID
 tcp_close:
-    push rbp
-    mov rbp, rsp
     push rbx
-    push rdi
-    sub rsp, 128
-
-    lea rbx, [tcp_sockets]
-    imul rcx, SOCKET_SIZE
-    add rbx, rcx
-
-    mov al, [rbx + 0]
-    cmp al, TCP_STATE_CLOSED
-    je .done
-
-    ; If ESTABLISHED or CLOSE_WAIT, send FIN-ACK
-    cmp al, TCP_STATE_LISTEN
-    je .just_close
-
-    ; Send FIN-ACK packet
-    mov rdi, rsp
-    
-    mov ax, [rbx + 2]               ; Src Port
-    xchg al, ah
-    mov [rdi + 0], ax
-
-    mov ax, [rbx + 4]               ; Dst Port
-    xchg al, ah
-    mov [rdi + 2], ax
-
-    mov eax, [rbx + 12]             ; Seq
-    bswap eax
-    mov [rdi + 4], eax
-
-    mov eax, [rbx + 16]             ; Ack
-    bswap eax
-    mov [rdi + 8], eax
-
-    mov byte [rdi + 12], 0x50
-    mov byte [rdi + 13], TCP_FLAG_FIN | TCP_FLAG_ACK
-    mov word [rdi + 14], 0x0020
-    mov word [rdi + 16], 0
-    mov word [rdi + 18], 0
-
-    ; Checksum
-    mov rcx, rdi
-    mov rdx, 20
-    mov r8d, [rbx + 8]
-    call tcp_calculate_checksum
-    mov [rdi + 16], ax
-
-    ; Send via IP
-    mov ecx, [rbx + 8]
-    mov edx, 6
-    mov r8, rdi
-    mov r9, 20
-    call ip_send
-
-    ; Connection socket — mark closed (listener stays in LISTEN separately)
-    mov byte [rbx + 0], TCP_STATE_CLOSED
-    mov byte [rbx + 1], 0
-    mov word [rbx + 4], 0
-    mov dword [rbx + 8], 0
-    mov dword [rbx + 12], 0
-    mov dword [rbx + 16], 0
-    mov dword [rbx + 32], 0
-    mov dword [rbx + 36], 0
-    jmp .done
-
-.just_close:
-    mov byte [rbx + 0], TCP_STATE_CLOSED
-
-.done:
-    add rsp, 128
-    pop rdi
+    cmp ecx, [hdr_sock]
+    jne .no_header
+    push rcx                        ; header with no body: send it now
+    xor edx, edx
+    xor r8d, r8d
+    call tcp_send
+    pop rcx
+.no_header:
+    call tcp_sock_ptr
+    mov rbx, rax
+    mov al, [rbx + S_STATE]
+    cmp al, TCP_STATE_ESTABLISHED
+    je .send_fin
+    cmp al, TCP_STATE_CLOSE_WAIT
+    jne .closed
+.send_fin:
+    mov rcx, rbx
+    mov edx, TCP_FLAG_FIN | TCP_FLAG_ACK
+    call tcp_send_control
+    mov byte [rbx + S_STATE], TCP_STATE_FIN_SENT ; tcp_poll resends it if lost
+    mov byte [rbx + S_ACCEPTED], 0
+    mov byte [rbx + S_TRIES], 8
+    call get_ticks
+    mov [rbx + S_TICK], rax
     pop rbx
-    pop rbp
+    ret
+.closed:
+    mov byte [rbx + S_STATE], TCP_STATE_CLOSED
+    mov byte [rbx + S_ACCEPTED], 0
+    pop rbx
+    ret
+
+; Call regularly from the main loop: resend unacknowledged FINs
+tcp_poll:
+    push rbx
+    push rsi
+    push rdi
+    call get_ticks
+    mov rsi, rax
+    lea rbx, [tcp_sockets]
+    mov edi, MAX_SOCKETS
+.next:
+    cmp byte [rbx + S_STATE], TCP_STATE_FIN_SENT
+    jne .skip
+    mov rax, rsi
+    sub rax, [rbx + S_TICK]
+    cmp rax, TCP_RTO_MS
+    jl .skip
+    mov [rbx + S_TICK], rsi
+    dec byte [rbx + S_TRIES]
+    js .drop
+    dec dword [rbx + S_SND_NXT]     ; same sequence number again
+    mov rcx, rbx
+    mov edx, TCP_FLAG_FIN | TCP_FLAG_ACK
+    call tcp_send_control
+    jmp .skip
+.drop:
+    mov byte [rbx + S_STATE], TCP_STATE_CLOSED
+.skip:
+    add rbx, SOCKET_SIZE
+    dec edi
+    jnz .next
+    pop rdi
+    pop rsi
+    pop rbx
     ret
 
 ; Parse incoming TCP Packets
-; RCX = Start of TCP packet header
-; RDX = Segment length (IP total length - IP header length)
-; R8d = Source IP
-; R9d = Destination IP
+; RCX = TCP header, RDX = Segment length, R8d = Source IP, R9d = Destination IP
 tcp_handle_packet:
     push rbp
     mov rbp, rsp
@@ -435,282 +488,277 @@ tcp_handle_packet:
     push r13
     push r14
     push r15
+    sub rsp, 24
+%define P_WND   dword [rbp - 60]
+%define P_REPLY dword [rbp - 64]
 
-    mov rsi, rcx                    ; rsi = TCP start
-    push rcx
-    lea rcx, [msg_tcp_pkt]
-    call serial_puts
-    pop rcx
-    mov rsi, rcx
-    mov r12, rdx                    ; r12 = length
-    mov r13d, r8d                   ; r13d = Src IP
-    mov r14d, r9d                   ; r14d = Dst IP
-
-    ; Check minimum TCP header size
-    cmp r12, 20
+    mov rsi, rcx                    ; RSI = header
+    mov r13d, r8d                   ; R13D = source IP
+    cmp edx, 20
     jb .done
-
-    ; Extract Ports
-    movzx ebx, word [rsi + 0]       ; Src Port
-    xchg bl, bh                     ; ebx = Src Port
-    
-    movzx ecx, word [rsi + 2]       ; Dst Port
-    xchg cl, ch                     ; ecx = Dst Port
-
-    ; Extract Seq/Ack
-    mov eax, [rsi + 4]
-    bswap eax                     ; eax = Seq (little endian)
-    mov r15d, eax                   ; r15d = incoming Seq
-
-    mov eax, [rsi + 8]
-    bswap eax                     ; eax = Ack (little endian)
-    mov r10d, eax                   ; r10d = incoming Ack
-
-    ; Get header length (offset is at byte 12)
     movzx eax, byte [rsi + 12]
-    shr al, 4                       ; Header length in dwords
-    shl al, 2                       ; Header length in bytes
-    movzx r8d, al                   ; r8d = TCP Header length
-    
-    ; Calculate payload length
-    mov r9d, r12d
-    sub r9d, r8d                    ; r9d = payload length
+    shr eax, 4
+    shl eax, 2                      ; header length
+    cmp eax, 20
+    jb .done
+    mov r12d, edx
+    sub r12d, eax                   ; R12D = payload length
+    jb .done
+    lea rdi, [rsi + rax]            ; RDI = payload
 
-    ; Extract Flags
-    movzx eax, byte [rsi + 13]      ; eax = Flags
+    mov r14d, [rsi + 4]
+    bswap r14d                      ; R14D = sequence number
+    mov r15d, [rsi + 8]
+    bswap r15d                      ; R15D = acknowledgement number
+    movzx eax, word [rsi + 14]
+    xchg al, ah
+    mov P_WND, eax
+    mov P_REPLY, 0
 
-    ; 1. Search Socket Table
-    lea rdi, [tcp_sockets]
-    xor rdx, rdx                    ; Socket index
+    ; Find the connection (all three of local port, remote port, remote IP)
+    movzx ecx, word [rsi + 2]
+    xchg cl, ch                     ; ECX = local port
+    movzx edx, word [rsi + 0]
+    xchg dl, dh                     ; EDX = remote port
+    lea rbx, [tcp_sockets]
+    mov eax, MAX_SOCKETS
+.search:
+    cmp byte [rbx + S_STATE], TCP_STATE_SYN_RECEIVED
+    jb .search_next                 ; CLOSED or LISTEN
+    cmp [rbx + S_LPORT], cx
+    jne .search_next
+    cmp [rbx + S_RPORT], dx
+    jne .search_next
+    cmp [rbx + S_RIP], r13d
+    je .found
+.search_next:
+    add rbx, SOCKET_SIZE
+    dec eax
+    jnz .search
 
-.search_loop:
-    cmp rdx, MAX_SOCKETS
-    jae .handle_new_conn
-
-    mov r11, rdx
-    imul r11, SOCKET_SIZE
-    lea r11, [rdi + r11]            ; r11 = current socket
-
-    mov r10b, [r11 + 0]             ; State
-    cmp r10b, TCP_STATE_CLOSED
-    je .next
-
-    movzx r10d, word [r11 + 2]      ; Local Port
-    cmp r10d, ecx
-    jne .next
-
-    ; LISTEN sockets are handled in .handle_new_conn (SYN path).
-    ; Matching them here would swallow SYNs without spawning.
-    mov r10b, [r11 + 0]
-    cmp r10b, TCP_STATE_LISTEN
-    je .next
-
-    cmp r10b, TCP_STATE_SYN_RECEIVED
-    je .process_state
-
-    cmp r10b, TCP_STATE_ESTABLISHED
-    jne .next
-
-    mov r10d, [r11 + 8]             ; Remote IP
-    cmp r10d, r13d
-    jne .next
-
-    movzx r10d, word [r11 + 4]      ; Remote Port
-    cmp r10d, ebx
-    je .process_state
-
-.next:
-    inc rdx
-    jmp .search_loop
-
-.handle_new_conn:
-    ; No active matching socket found. Is it SYN?
+    ; ---- No such connection ----
+    mov al, [rsi + 13]
+    test al, TCP_FLAG_RST
+    jnz .done
     test al, TCP_FLAG_SYN
+    jnz .new_connection
+    test al, TCP_FLAG_FIN
     jz .done
-
-    ; Search for a listening socket on local port ecx
-    lea rdi, [tcp_sockets]
-    xor rdx, rdx
-.listen_search:
-    cmp rdx, MAX_SOCKETS
-    jae .done
-
-    mov r11, rdx
-    imul r11, SOCKET_SIZE
-    lea r11, [rdi + r11]
-
-    mov r10b, [r11 + 0]
-    cmp r10b, TCP_STATE_LISTEN
-    jne .next_listen
-
-    movzx r10d, word [r11 + 2]
-    cmp r10d, ecx
-    je .spawn_socket                ; Found listener! Spawn connection.
-
-.next_listen:
-    inc rdx
-    jmp .listen_search
-
-.spawn_socket:
-    ; Allocate a free socket for this connection; keep the listener in LISTEN
-    ; so the browser can open multiple image requests in parallel.
-    push r12
-    push r14
-    mov r14, r11                    ; r14 = listener socket
-
-    lea rdi, [tcp_sockets]
-    xor rdx, rdx
-.find_free:
-    cmp rdx, MAX_SOCKETS
-    jae .spawn_busy
-
-    mov r11, rdx
-    imul r11, SOCKET_SIZE
-    lea r11, [rdi + r11]
-    cmp byte [r11 + 0], TCP_STATE_CLOSED
-    je .spawn_found
-    inc rdx
-    jmp .find_free
-
-.spawn_busy:
-    pop r14
-    pop r12
+    ; FIN for a connection we already closed: acknowledge it so the peer can
+    ; finish, using a throwaway socket
+    sub rsp, SOCKET_SIZE
+    mov rbx, rsp
+    mov [rbx + S_LPORT], cx
+    mov [rbx + S_RPORT], dx
+    mov [rbx + S_RIP], r13d
+    mov [rbx + S_SND_NXT], r15d
+    lea eax, [r14d + r12d + 1]
+    mov [rbx + S_RCV_NXT], eax
+    mov rcx, rbx
+    mov edx, TCP_FLAG_ACK
+    call tcp_send_control
     jmp .done
 
-.spawn_found:
-    lea rcx, [msg_tcp_syn]
-    call serial_puts
+.new_connection:
+    test al, TCP_FLAG_ACK
+    jnz .done
+    ; Is anyone listening?
+    lea rax, [tcp_sockets]
+    mov r8d, MAX_SOCKETS
+.listen_search:
+    cmp byte [rax + S_STATE], TCP_STATE_LISTEN
+    jne .listen_next
+    cmp [rax + S_LPORT], cx
+    je .listening
+.listen_next:
+    add rax, SOCKET_SIZE
+    dec r8d
+    jnz .listen_search
+    jmp .done
 
-    movzx r12d, word [r14 + 2]      ; local port from listener
-
-    mov byte [r11 + 0], TCP_STATE_SYN_RECEIVED
-    mov byte [r11 + 1], 0           ; not yet accepted by http
-    mov [r11 + 2], r12w             ; Local Port
-    mov [r11 + 4], bx               ; Remote Port
-    mov [r11 + 8], r13d             ; Remote IP
-    mov dword [r11 + 12], 1000      ; Local Seq
-    mov r10d, r15d
-    inc r10d
-    mov [r11 + 16], r10d            ; Remote Seq
-
-    ; Recv buffer: reuse listener page if child has none — allocate fresh
-    cmp qword [r11 + 24], 0
-    jne .spawn_buf_ok
-    extern pmm_alloc_page
+.listening:
+    mov r8d, ecx
+    call tcp_find_free
+    test rax, rax
+    jnz .have_socket
+    call tcp_reclaim_idle           ; table full: drop the oldest silent one
+    test rax, rax
+    jz .done
+.have_socket:
+    mov rbx, rax
+    movzx ecx, word [rsi + 2]
+    xchg cl, ch
+    movzx edx, word [rsi + 0]
+    xchg dl, dh
+    mov [rbx + S_LPORT], cx
+    mov [rbx + S_RPORT], dx
+    mov [rbx + S_RIP], r13d
+    mov byte [rbx + S_ACCEPTED], 0
+    lea eax, [r14d + 1]
+    mov [rbx + S_RCV_NXT], eax
+    mov eax, P_WND
+    mov [rbx + S_SND_WND], eax
+    mov dword [rbx + S_RXW], 0
+    mov dword [rbx + S_RXR], 0
+    rdtsc                           ; varying initial sequence number
+    mov [rbx + S_SND_NXT], eax
+    mov [rbx + S_SND_UNA], eax
+    mov dword [rbx + S_DUPACKS], 0
+    call get_ticks
+    mov [rbx + S_TICK], rax
+    cmp qword [rbx + S_RXBUF], 0
+    jne .have_buffer
     call pmm_alloc_page
     test rax, rax
-    jz .spawn_busy_free
-    mov [r11 + 24], rax
-.spawn_buf_ok:
-    mov dword [r11 + 32], 0
-    mov dword [r11 + 36], 0
-
-    lea rcx, [r11]
+    jz .done
+    mov [rbx + S_RXBUF], rax
+.have_buffer:
+    mov byte [rbx + S_STATE], TCP_STATE_SYN_RECEIVED
+    mov rcx, rbx
     mov edx, TCP_FLAG_SYN | TCP_FLAG_ACK
     call tcp_send_control
-    pop r14
-    pop r12
     jmp .done
 
-.spawn_busy_free:
-    mov byte [r11 + 0], TCP_STATE_CLOSED
-    pop r14
-    pop r12
-    jmp .done
+    ; ---- Existing connection in RBX ----
+.found:
+    cmp byte [rbx + S_STATE], TCP_STATE_RESET
+    je .done
+    mov al, [rsi + 13]
+    test al, TCP_FLAG_RST
+    jnz .peer_reset
 
-.process_state:
-    ; Process socket in r11 based on flags in eax and state in [r11 + 0]
-    mov r10b, [r11 + 0]             ; Socket State
-    
-    cmp r10b, TCP_STATE_SYN_RECEIVED
-    jne .check_established
-
-    ; Retransmitted SYN: resend SYN-ACK
     test al, TCP_FLAG_SYN
-    jz .synrecv_ack
-    lea rcx, [r11]
+    jz .not_syn
+    lea eax, [r14d + 1]
+    cmp eax, [rbx + S_RCV_NXT]
+    jne .port_reused
+    ; Repeated SYN: our SYN-ACK was lost
+    cmp byte [rbx + S_STATE], TCP_STATE_SYN_RECEIVED
+    jne .send_ack
+    mov eax, [rbx + S_SND_UNA]
+    mov [rbx + S_SND_NXT], eax
+    mov rcx, rbx
     mov edx, TCP_FLAG_SYN | TCP_FLAG_ACK
     call tcp_send_control
     jmp .done
+.port_reused:
+    ; The peer forgot the old connection and is starting over. If the app
+    ; still owns it, flag it and let the peer's next SYN through.
+    cmp byte [rbx + S_ACCEPTED], 0
+    jne .peer_reset
+    mov byte [rbx + S_STATE], TCP_STATE_CLOSED
+    movzx ecx, word [rbx + S_LPORT]
+    mov al, [rsi + 13]
+    jmp .new_connection
 
-.synrecv_ack:
-    ; Expecting ACK (flags at eax)
+.peer_reset:
+    cmp byte [rbx + S_ACCEPTED], 0
+    jne .reset_owned
+    mov byte [rbx + S_STATE], TCP_STATE_CLOSED
+    jmp .done
+.reset_owned:
+    mov byte [rbx + S_STATE], TCP_STATE_RESET
+    jmp .done
+
+.not_syn:
     test al, TCP_FLAG_ACK
     jz .done
-
-    ; Transition to ESTABLISHED!
-    mov byte [r11 + 0], TCP_STATE_ESTABLISHED
-    lea rcx, [msg_tcp_est]
-    call serial_puts
-    jmp .done
-
-.check_established:
-    cmp r10b, TCP_STATE_ESTABLISHED
-    jne .check_last_ack
-
-    ; Check for FIN (client closing)
-    test al, TCP_FLAG_FIN
-    jz .process_data
-
-    ; Client wants to close. Send ACK of FIN and set state to CLOSE_WAIT
-    mov r10d, r15d
-    inc r10d                        ; Remote Seq = incoming Seq + 1
-    mov [r11 + 16], r10d
-
-    lea rcx, [r11]
-    mov edx, TCP_FLAG_ACK
-    call tcp_send_control
-    
-    mov byte [r11 + 0], TCP_STATE_CLOSE_WAIT
-    jmp .done
-
-.process_data:
-    ; Check if payload length > 0
-    test r9d, r9d
-    jz .ack_only
-
-    ; rsi still points at TCP header; payload is at rsi + header_len
-    lea r10, [rsi + r8]             ; r10 = payload source
-
-    mov rdi, [r11 + 24]             ; recv page
-    test rdi, rdi
-    jz .ack_only
-
-    mov eax, [r11 + 32]             ; write pointer
-    add rdi, rax                    ; destination
-
-    mov rsi, r10
-    mov rcx, r9
-    rep movsb
-
-    ; Update Write Pointer
-    mov eax, [r11 + 32]
-    add eax, r9d
-    mov [r11 + 32], eax
-
-    ; Update Remote Seq: Remote Seq = incoming Seq + payload_len
-    mov eax, r15d
-    add eax, r9d
-    mov [r11 + 16], eax
-
-.ack_only:
-    ; Send ACK packet
-    lea rcx, [r11]
-    mov edx, TCP_FLAG_ACK
-    call tcp_send_control
-    jmp .done
-
-.check_last_ack:
-    cmp r10b, TCP_STATE_LAST_ACK
+    cmp byte [rbx + S_STATE], TCP_STATE_SYN_RECEIVED
+    jne .established
+    cmp r15d, [rbx + S_SND_NXT]
     jne .done
+    mov byte [rbx + S_STATE], TCP_STATE_ESTABLISHED
+.established:
+    cmp byte [rbx + S_STATE], TCP_STATE_FIN_SENT
+    je .no_tick                     ; TICK is the FIN resend timer now
+    call get_ticks
+    mov [rbx + S_TICK], rax
+.no_tick:
 
-    ; Expecting ACK of our FIN
-    test al, TCP_FLAG_ACK
-    jz .done
+    ; Acknowledgement: SND_UNA < ack <= SND_NXT (modulo 2^32)
+    mov eax, [rbx + S_SND_NXT]
+    sub eax, r15d
+    js .ack_done
+    mov eax, r15d
+    sub eax, [rbx + S_SND_UNA]
+    js .ack_done                    ; old duplicate: ignore its window too
+    jnz .new_ack
+    test r12d, r12d
+    jnz .new_ack
+    cmp r15d, [rbx + S_SND_NXT]
+    je .new_ack                     ; nothing outstanding
+    inc dword [rbx + S_DUPACKS]
+.new_ack:
+    mov [rbx + S_SND_UNA], r15d
+    mov eax, P_WND
+    mov [rbx + S_SND_WND], eax
+.ack_done:
 
-    mov byte [r11 + 0], TCP_STATE_CLOSED
+    ; Payload
+    cmp r14d, [rbx + S_RCV_NXT]
+    je .in_order
+    mov P_REPLY, 1                  ; duplicate, gap or keepalive: re-ACK
+    jmp .reply
+.in_order:
+    test r12d, r12d
+    jz .check_fin
+    mov P_REPLY, 1
+    mov eax, [rbx + S_RXW]
+    lea ecx, [eax + r12d]
+    cmp ecx, RXBUF_SIZE
+    ja .reply                       ; no room: do not acknowledge it
+    mov [rbx + S_RXW], ecx
+    add [rbx + S_RCV_NXT], r12d
+    xchg rsi, rdi                   ; RSI = payload, RDI = header (saved)
+    push rdi
+    mov rdi, [rbx + S_RXBUF]
+    add rdi, rax
+    mov ecx, r12d
+    rep movsb
+    pop rsi
+.check_fin:
+    test byte [rsi + 13], TCP_FLAG_FIN
+    jz .reply
+    cmp byte [rbx + S_STATE], TCP_STATE_FIN_SENT
+    jne .open_side
+    inc dword [rbx + S_RCV_NXT]     ; both sides closed
+    mov P_REPLY, 1
+    jmp .reply
+.open_side:
+    cmp byte [rbx + S_STATE], TCP_STATE_ESTABLISHED
+    jne .reply
+    inc dword [rbx + S_RCV_NXT]
+    mov byte [rbx + S_STATE], TCP_STATE_CLOSE_WAIT
+    mov P_REPLY, 1
+    ; A connection that never asked for anything can be closed right away
+    cmp byte [rbx + S_ACCEPTED], 0
+    jne .reply
+    mov eax, [rbx + S_RXW]
+    cmp eax, [rbx + S_RXR]
+    jne .reply
+    mov rcx, rbx
+    mov edx, TCP_FLAG_FIN | TCP_FLAG_ACK
+    call tcp_send_control
+    mov byte [rbx + S_STATE], TCP_STATE_CLOSED
+    jmp .done
 
+.reply:
+    cmp P_REPLY, 0
+    je .replied
+.send_ack:
+    mov rcx, rbx
+    mov edx, TCP_FLAG_ACK
+    call tcp_send_control
+.replied:
+    ; Our FIN is acknowledged: done. Anything later is handled statelessly.
+    cmp byte [rbx + S_STATE], TCP_STATE_FIN_SENT
+    jne .done
+    mov eax, [rbx + S_SND_UNA]
+    cmp eax, [rbx + S_SND_NXT]
+    jne .done
+    mov byte [rbx + S_STATE], TCP_STATE_CLOSED
 .done:
+    lea rsp, [rbp - 56]
     pop r15
     pop r14
     pop r13
@@ -721,80 +769,111 @@ tcp_handle_packet:
     pop rbp
     ret
 
-; Send TCP Control Packet (SYN-ACK, ACK, FIN-ACK, etc.)
-; RCX = Socket pointer
-; RDX = Flags (SYN, ACK, FIN, etc.)
-tcp_send_control:
-    push rbp
-    mov rbp, rsp
+; Reset and free the longest-idle connection the application does not own.
+; RAX = socket or 0
+tcp_reclaim_idle:
     push rbx
-    push rdi
-    push r12
-    push r13
-    sub rsp, 128                    ; Temp stack buffer
-
-    mov rbx, rcx                    ; rbx = Socket pointer
-    mov r12d, edx                   ; r12d = Flags
-    mov rdi, rsp                    ; rdi = TCP packet
-
-    ; Source Port
-    mov ax, [rbx + 2]
-    xchg al, ah
-    mov [rdi + 0], ax
-
-    ; Destination Port
-    mov ax, [rbx + 4]
-    xchg al, ah
-    mov [rdi + 2], ax
-
-    ; Seq
-    mov eax, [rbx + 12]
-    bswap eax
-    mov [rdi + 4], eax
-
-    ; Ack
-    mov eax, [rbx + 16]
-    bswap eax
-    mov [rdi + 8], eax
-
-    ; Header Len (20 bytes = 5 dwords -> 0x50)
-    mov byte [rdi + 12], 0x50
-    ; Flags
-    mov al, r12b
-    mov byte [rdi + 13], al
-    ; Window Size = 8192
-    mov word [rdi + 14], 0x0020
-    ; Checksum = 0
-    mov word [rdi + 16], 0
-    ; Urgent = 0
-    mov word [rdi + 18], 0
-
-    ; Calculate checksum
-    mov rcx, rdi
-    mov rdx, 20                     ; Length = 20
-    mov r8d, [rbx + 8]              ; Dest IP
-    call tcp_calculate_checksum
-    mov [rdi + 16], ax
-
-    ; Send via IP
-    mov ecx, [rbx + 8]              ; Dest IP
-    mov edx, 6                      ; TCP
-    mov r8, rdi                     ; Payload
-    mov r9, 20                      ; Length
-    call ip_send
-
-    ; If we sent SYN or FIN, increment local seq by 1
-    test r12d, TCP_FLAG_SYN | TCP_FLAG_FIN
-    jz .no_inc
-    inc dword [rbx + 12]
-
-.no_inc:
-    add rsp, 128
-    pop r13
-    pop r12
-    pop rdi
+    xor ebx, ebx
+    lea rax, [tcp_sockets]
+    mov ecx, MAX_SOCKETS
+.next:
+    cmp byte [rax + S_STATE], TCP_STATE_SYN_RECEIVED
+    jb .skip
+    cmp byte [rax + S_ACCEPTED], 0
+    jne .skip
+    mov rdx, [rax + S_TICK]
+    test rbx, rbx
+    jz .take
+    cmp rdx, [rbx + S_TICK]
+    jae .skip
+.take:
+    mov rbx, rax
+.skip:
+    add rax, SOCKET_SIZE
+    dec ecx
+    jnz .next
+    test rbx, rbx
+    jz .done
+    mov rcx, rbx
+    mov edx, TCP_FLAG_RST | TCP_FLAG_ACK
+    call tcp_send_control
+    mov byte [rbx + S_STATE], TCP_STATE_CLOSED
+.done:
+    mov rax, rbx
     pop rbx
-    pop rbp
+    ret
+
+; Send a segment without data. RCX = Socket pointer, RDX = Flags
+tcp_send_control:
+    push rbx
+    push r12
+    sub rsp, 32
+    mov rbx, rcx
+    mov r12d, edx
+    mov r8d, [rbx + S_SND_NXT]
+    lea r9, [rsp]
+    xor eax, eax
+    test edx, TCP_FLAG_SYN
+    jz .emit
+    ; Advertise our MSS (option kind 2, length 4)
+    mov dword [rsp + 20], 0x00000402 | ((TCP_MSS >> 8) << 16) | ((TCP_MSS & 0xFF) << 24)
+    mov eax, 4
+.emit:
+    call tcp_emit
+    test r12d, TCP_FLAG_SYN | TCP_FLAG_FIN
+    jz .done
+    inc dword [rbx + S_SND_NXT]
+.done:
+    add rsp, 32
+    pop r12
+    pop rbx
+    ret
+
+; Fill in the 20-byte header at R9, checksum it and send.
+; RCX = Socket pointer, EDX = Flags, R8D = Sequence number,
+; R9 = segment buffer, RAX = bytes following the header (options when SYN)
+tcp_emit:
+    push rbx
+    push rsi
+    push rdi
+    mov rbx, rcx
+    mov rsi, r9
+    lea rdi, [rax + 20]             ; segment length
+
+    mov byte [rsi + 12], 0x50
+    test edx, TCP_FLAG_SYN
+    jz .no_options
+    mov byte [rsi + 12], 0x60
+.no_options:
+    mov [rsi + 13], dl
+    mov ax, [rbx + S_LPORT]
+    xchg al, ah
+    mov [rsi + 0], ax
+    mov ax, [rbx + S_RPORT]
+    xchg al, ah
+    mov [rsi + 2], ax
+    bswap r8d
+    mov [rsi + 4], r8d
+    mov eax, [rbx + S_RCV_NXT]
+    bswap eax
+    mov [rsi + 8], eax
+    mov word [rsi + 14], ((RXBUF_SIZE & 0xFF) << 8) | (RXBUF_SIZE >> 8)
+    mov dword [rsi + 16], 0         ; checksum, urgent pointer
+
+    mov rcx, rsi
+    mov rdx, rdi
+    mov r8d, [rbx + S_RIP]
+    call tcp_calculate_checksum
+    mov [rsi + 16], ax
+
+    mov ecx, [rbx + S_RIP]
+    mov edx, 6
+    mov r8, rsi
+    mov r9, rdi
+    call ip_send
+    pop rdi
+    pop rsi
+    pop rbx
     ret
 
 ; Calculate TCP Checksum (includes pseudo-header)
@@ -872,10 +951,13 @@ tcp_calculate_checksum:
     ret
 
 section .data
-msg_tcp_syn db "TCP: SYN received, sending SYN-ACK", 13, 10, 0
-msg_tcp_pkt db "TCP-PKT", 13, 10, 0
-msg_tcp_est db "TCP: ESTABLISHED", 13, 10, 0
+align 8
+hdr_ptr dq 0
+hdr_len dq 0
+hdr_sock dd -1
+msg_tcp_timeout db "TCP: peer stopped responding, dropping connection", 13, 10, 0
 
 section .bss
-align 16
+alignb 16
 tcp_sockets resb MAX_SOCKETS * SOCKET_SIZE
+tcp_rx_buf resb 2048

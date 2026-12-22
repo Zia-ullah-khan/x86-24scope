@@ -54,17 +54,26 @@ serial_init:
 serial_wait:
     push rdx
     push rax
+    push rcx
     mov dx, PORT + 5
+    mov ecx, 100000                 ; about 0.1 s; a character takes 0.09 ms
 .loop:
     in al, dx
     test al, 0x20                   ; Transmit Holding Register Empty bit
-    jz .loop
+    jnz .ready
+    dec ecx
+    jnz .loop
+    mov byte [serial_dead], 1       ; no working UART: stop using it
+.ready:
+    pop rcx
     pop rax
     pop rdx
     ret
 
 serial_putchar:
     ; RCX = character byte
+    cmp byte [serial_dead], 0
+    jne .skip
     push rdx
     push rax
 
@@ -76,6 +85,7 @@ serial_putchar:
 
     pop rax
     pop rdx
+.skip:
     ret
 
 serial_puts:
@@ -130,3 +140,6 @@ serial_put_hex:
     pop rdi
     pop rbx
     ret
+
+section .data
+serial_dead db 0

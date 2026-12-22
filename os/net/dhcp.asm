@@ -7,6 +7,7 @@ default rel
 section .text
 
 global dhcp_init
+global dhcp_poll
 global dhcp_handle_packet
 global dhcp_get_our_ip
 global dhcp_get_gateway_ip
@@ -92,7 +93,7 @@ dhcp_init:
     call dhcp_send_discover
     call get_ticks
     mov rbx, rax
-    add rbx, 10000                  ; 10 second timeout
+    add rbx, 15000                  ; 15 second timeout, then retry in background
     mov r12, rax
     add r12, 2000                   ; retransmit every 2s
 
@@ -104,9 +105,7 @@ dhcp_init:
     cmp rax, rbx
     jae .fallback
 
-    ; Retransmit DISCOVER while still discovering
-    cmp byte [dhcp_state], STATE_DISCOVERING
-    jne .pump_rx
+    ; Retransmit whatever is outstanding
     cmp rax, r12
     jb .pump_rx
     push rax
@@ -114,7 +113,7 @@ dhcp_init:
     call con_puts
     lea rcx, [msg_dhcp_retry]
     call serial_puts
-    call dhcp_send_discover
+    call dhcp_retransmit
     pop rax
     add rax, 2000
     mov r12, rax
@@ -125,15 +124,6 @@ dhcp_init:
     call wifi_recv_packet
     test rax, rax
     jz .no_rx
-    push rax
-    lea rcx, [msg_dhcp_rx]
-    call con_puts
-    pop rax
-    push rax
-    mov rcx, rax
-    call con_put_dec
-    call con_newline
-    pop rax
     lea rcx, [dhcp_rx_buf]
     mov rdx, rax
     call net_handle_packet
@@ -189,6 +179,40 @@ dhcp_init:
     pop rbp
     ret
 
+; Resend DISCOVER, or REQUEST if an offer is being confirmed. A lost REQUEST
+; or ACK is retried twice before starting over.
+dhcp_retransmit:
+    cmp byte [dhcp_state], STATE_REQUESTING
+    jne .discover
+    dec byte [request_tries]
+    js .discover
+    mov ecx, [offered_ip]
+    mov edx, [server_ip]
+    jmp dhcp_send_request
+.discover:
+    jmp dhcp_send_discover
+
+; Call regularly from the main loop: keeps asking for a lease every 4 s when
+; boot finished without one (cable plugged in late, slow switch port, ...)
+dhcp_poll:
+    cmp byte [dhcp_state], STATE_BOUND
+    je .done
+    call wifi_needs_association
+    test rax, rax
+    jz .wired
+    call wifi_is_associated
+    test rax, rax
+    jz .done
+.wired:
+    call get_ticks
+    cmp rax, [next_poll]
+    jb .done
+    add rax, 4000
+    mov [next_poll], rax
+    call dhcp_retransmit
+.done:
+    ret
+
 ; Send DHCP DISCOVER
 dhcp_send_discover:
     push rbp
@@ -241,9 +265,9 @@ dhcp_send_discover:
     mov byte [rdi + 0], 255
     inc rdi
 
-    ; Calculate total size
-    mov r10, rdi
-    sub r10, rbx                    ; r10 = packet size
+    ; Pad to 300 bytes: some servers and relays drop anything below the BOOTP
+    ; minimum (the buffer is already zeroed)
+    mov r10d, 300
 
     ; Send UDP: src 68, dst 67, ip 255.255.255.255, payload rbx, size r10
     mov ecx, 68                     ; src port
@@ -300,6 +324,8 @@ dhcp_send_request:
 
     ; Magic Cookie
     mov dword [rbx + DHCP_COOKIE], 0x63538263
+    mov [offered_ip], r12d
+    mov [server_ip], r13d
 
     ; Options
     lea rdi, [rbx + 240]
@@ -324,13 +350,22 @@ dhcp_send_request:
     mov [rdi + 2], eax
     add rdi, 6
 
+    ; Option 55: ask for subnet mask, router and DNS again; servers may leave
+    ; them out of the ACK otherwise
+    mov byte [rdi + 0], 55
+    mov byte [rdi + 1], 3
+    mov byte [rdi + 2], 1
+    mov byte [rdi + 3], 3
+    mov byte [rdi + 4], 6
+    add rdi, 5
+
     ; Option 255: End
     mov byte [rdi + 0], 255
     inc rdi
 
-    ; Calculate total size
-    mov r10, rdi
-    sub r10, rbx
+    ; Pad to 300 bytes: some servers and relays drop anything below the BOOTP
+    ; minimum (the buffer is already zeroed)
+    mov r10d, 300
 
     ; Send UDP
     mov ecx, 68
@@ -369,6 +404,11 @@ dhcp_handle_packet:
     mov rbx, rcx                    ; rbx = DHCP packet start
     mov r12, rdx                    ; r12 = length
 
+    ; Need the fixed part plus the magic cookie
+    cmp r12, 241
+    jb .done
+    lea r9, [rbx + r12]             ; r9 = end of packet
+
     ; Verify boot reply (op = 2)
     mov al, [rbx + DHCP_OP]
     cmp al, 2
@@ -390,11 +430,23 @@ dhcp_handle_packet:
     xor r8d, r8d                    ; r8d = message type (Option 53)
 
 .parse_loop:
+    cmp rsi, r9
+    jae .parse_done
     movzx eax, byte [rsi]           ; Option code
     cmp al, 255                     ; End option
     je .parse_done
-
+    test al, al                     ; Pad option: a single byte, no length
+    jnz .has_length
+    inc rsi
+    jmp .parse_loop
+.has_length:
+    lea rdx, [rsi + 2]
+    cmp rdx, r9
+    ja .parse_done
     movzx edx, byte [rsi + 1]       ; Option length
+    lea rcx, [rsi + rdx + 2]
+    cmp rcx, r9                     ; option runs past the packet
+    ja .parse_done
 
     cmp al, 53                      ; Message Type
     jne .check_subnet
@@ -432,6 +484,7 @@ dhcp_handle_packet:
     jne .done
 
     ; Send REQUEST
+    mov byte [request_tries], 2
     mov ecx, r13d                   ; Offered IP
     mov edx, r14d                   ; Server IP
     call dhcp_send_request
@@ -441,7 +494,12 @@ dhcp_handle_packet:
     cmp byte [dhcp_state], STATE_REQUESTING
     jne .done
 
-    ; REQUESTING state: we expect ACK (r8d = 5)
+    ; REQUESTING state: NAK (r8d = 6) means start over, ACK (r8d = 5) binds
+    cmp r8d, 6
+    jne .not_nak
+    mov byte [dhcp_state], STATE_DISCOVERING
+    jmp .done
+.not_nak:
     cmp r8d, 5
     jne .done
 
@@ -571,6 +629,11 @@ dhcp_is_bound:
 
 section .data
 align 8
+next_poll dq 0
+offered_ip dd 0
+server_ip dd 0
+request_tries db 0
+align 8
 our_ip dd 0
 gateway_ip dd 0
 subnet_mask dd 0
@@ -579,9 +642,8 @@ dhcp_state db STATE_INIT
 msg_dhcp_start db "DHCP: Requesting IP address (discovering)...", 13, 10, 0
 msg_dhcp_bound db "DHCP: Lease bound successfully!", 13, 10, 0
 msg_dhcp_timeout db "DHCP: Request timeout. Using fallback static IP.", 13, 10, 0
-msg_dhcp_nolease db "DHCP: No lease (real NIC needs working link/WiFi ALIVE).", 13, 10, 0
-msg_dhcp_retry db "DHCP: Retransmitting DISCOVER...", 13, 10, 0
-msg_dhcp_rx db "DHCP: RX frame bytes=", 0
+msg_dhcp_nolease db "DHCP: No lease yet. Check the cable; still trying in the background.", 13, 10, 0
+msg_dhcp_retry db "DHCP: No answer yet, retrying...", 13, 10, 0
 msg_dhcp_loopback db "DHCP: Loopback only — bound 127.0.0.1 (no external NIC).", 13, 10, 0
 msg_dhcp_no_assoc db "DHCP: WiFi not associated; using fallback IP.", 13, 10, 0
 msg_ip db "  IP Address:  ", 0

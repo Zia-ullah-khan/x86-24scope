@@ -303,6 +303,7 @@
     let selectedCallsign = null;
     let aircraftState = {};
     let lastUpdate = performance.now();
+    let isDemo = false;
 
     function loadImage(name, url, w, h, sdf) {
       return new Promise((resolve) => {
@@ -407,11 +408,13 @@
 
     function renderAircraft() {
       if (!ready) return;
-      const elapsed = (performance.now() - lastUpdate) / 1000;
+      // Hold live tracks in place once their data is stale; demo tracks keep flying
+      let elapsed = (performance.now() - lastUpdate) / 1000;
+      if (!isDemo) elapsed = Math.min(elapsed, 8);
       const features = [];
       for (const [cs, ac] of Object.entries(aircraftState)) {
         let x = ac.position.x, y = ac.position.y;
-        if (!ac.isOnGround && (ac.groundSpeed || 0) > 5 && elapsed < 8) {
+        if (!ac.isOnGround && (ac.groundSpeed || 0) > 5) {
           const hdg = ((ac.heading || 0) - 90) * DEG_TO_RAD;
           const spd = (ac.groundSpeed || 0) * STUDS_PER_SEC;
           x += Math.cos(hdg) * spd * elapsed;
@@ -441,9 +444,13 @@
 
     async function refreshAircraft() {
       const live = await fetchAircraft();
-      aircraftState = live || aircraftState;
-      if (!live && Object.keys(aircraftState).length === 0) aircraftState = seedDemoAircraft();
-      lastUpdate = performance.now();
+      if (live) {
+        aircraftState = live;
+        isDemo = false;
+        lastUpdate = performance.now();
+      } else if (isDemo && performance.now() - lastUpdate > 120000) {
+        lastUpdate = performance.now(); // restart the demo before it leaves the map
+      }
       renderAircraft();
     }
 
@@ -575,6 +582,7 @@
 
         ready = true;
         aircraftState = seedDemoAircraft();
+        isDemo = true;
         lastUpdate = performance.now();
         renderAircraft();
         refreshAircraft();
@@ -582,7 +590,7 @@
       });
 
       map.on("click", (e) => {
-        if (!measureMode) return;
+        if (!ready || !measureMode) return;
         const pt = { lng: e.lngLat.lng, lat: e.lngLat.lat };
         measurePoints = measurePoints.length >= 2 ? [pt] : measurePoints.concat([pt]);
         if (measurePoints.length < 2) {
@@ -611,6 +619,7 @@
     }
 
     document.getElementById("btn-labels").addEventListener("click", () => {
+      if (!ready) return;
       showLabels = !showLabels;
       const btn = document.getElementById("btn-labels");
       btn.classList.toggle("active", showLabels);
@@ -622,6 +631,7 @@
     });
 
     document.getElementById("btn-measure").addEventListener("click", () => {
+      if (!ready) return;
       measureMode = !measureMode;
       measurePoints = [];
       const btn = document.getElementById("btn-measure");

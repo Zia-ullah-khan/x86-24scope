@@ -14,6 +14,8 @@ extern wifi_get_mac
 extern arp_handle_packet
 extern arp_cache_add
 extern ip_handle_packet
+extern dhcp_get_our_ip
+extern dhcp_get_subnet_mask
 extern con_puts
 extern serial_puts
 
@@ -67,6 +69,18 @@ net_handle_packet:
     ; Learn Ethernet src MAC <-> IPv4 src for replies (avoids ARP race)
     cmp rdi, 14+20
     jb .ip_dispatch
+    ; ...but only from neighbours talking to us: broadcast chatter would evict
+    ; useful entries, and routed packets carry the router's MAC
+    call dhcp_get_our_ip
+    test eax, eax
+    jz .ip_dispatch
+    cmp eax, [rsi + 14 + 16]        ; IP dst
+    jne .ip_dispatch
+    mov ecx, eax
+    xor ecx, [rsi + 14 + 12]
+    call dhcp_get_subnet_mask
+    test ecx, eax
+    jnz .ip_dispatch
     lea rcx, [rsi + 6]              ; Eth src MAC
     mov edx, [rsi + 14 + 12]        ; IP src (offset 12 in IPv4 header)
     call arp_cache_add

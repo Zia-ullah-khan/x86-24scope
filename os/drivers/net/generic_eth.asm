@@ -516,21 +516,25 @@ generic_eth_driver_send:
     pop rbp
     ret
 
+; There is one TX bounce buffer, so wait (up to 100 ms) until the device has
+; consumed everything queued so far. Ring indices are 16-bit and wrap.
 virtio_reclaim_tx:
     push rbx
     push rsi
-    ; used ring at second page boundary for VQ_SIZE=256 layout
     lea rsi, [tx_vring]
-    add rsi, 8192
-    movzx eax, word [rsi + 2]       ; used.idx
-    mov ebx, [tx_used_idx]
-.reclaim:
-    cmp ebx, eax
-    jae .done
-    inc ebx
-    jmp .reclaim
+    add rsi, 8192                   ; used ring
+    mov ebx, 100
+.wait:
+    mov ax, [rsi + 2]               ; used.idx
+    cmp ax, [tx_avail_idx]
+    je .done
+    push rcx
+    mov rcx, 1
+    call sleep_ms
+    pop rcx
+    dec ebx
+    jnz .wait
 .done:
-    mov [tx_used_idx], ebx
     pop rsi
     pop rbx
     ret
@@ -555,8 +559,8 @@ generic_eth_driver_recv:
     add rsi, 8192                   ; used ring (page-aligned after avail)
     movzx eax, word [rsi + 2]       ; used.idx
     mov ebx, [rx_last_used]
-    cmp ebx, eax
-    jae .empty
+    cmp bx, ax                      ; 16-bit: used.idx wraps at 65536
+    je .empty
 
     mov edx, ebx
     and edx, VQ_SIZE - 1

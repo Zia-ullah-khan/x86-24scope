@@ -102,9 +102,48 @@ vmm_init:
     cmp rbx, 2048
     jb .map_4gb
 
-    ; 5. Map Framebuffer if it is above 4GB
     test r12, r12
     jz .load_cr3
+
+    ; 4b. Identity map RAM above 4GB. UEFI often places the RAM disk (and may
+    ; place this image and its stack) up there on machines with more memory.
+    mov rsi, [r12 + 32]             ; MemoryMapBase
+    mov rbx, [r12 + 40]             ; MemoryMapSize
+    add rbx, rsi                    ; rbx = end of map
+.next_region:
+    cmp rsi, rbx
+    jae .regions_done
+    mov eax, [rsi]                  ; Type
+    test eax, eax
+    jz .skip_region                 ; reserved
+    cmp eax, 10
+    ja .skip_region                 ; MMIO and others
+    cmp eax, 8
+    je .skip_region                 ; unusable
+    mov rdi, [rsi + 8]              ; PhysicalStart
+    mov r13, [rsi + 24]             ; NumberOfPages
+    shl r13, 12
+    add r13, rdi                    ; r13 = end
+    mov rax, 0x100000000
+    cmp rdi, rax
+    cmovb rdi, rax                  ; below 4GB is mapped already
+    and rdi, ~0x1FFFFF
+.map_region:
+    cmp rdi, r13
+    jae .skip_region
+    mov rcx, rdi
+    mov rdx, rdi
+    call vmm_map_large_page
+    test eax, eax
+    jz .regions_done                ; out of page-table memory
+    add rdi, 0x200000
+    jmp .map_region
+.skip_region:
+    add rsi, [r12 + 48]             ; DescriptorSize
+    jmp .next_region
+.regions_done:
+
+    ; 5. Map Framebuffer if it is above 4GB
     mov rbx, [r12 + 16]             ; FrameBufferBase
     mov rsi, [r12 + 24]             ; FrameBufferSize
     test rbx, rbx
@@ -284,7 +323,6 @@ vmm_map_mmio:
     mov rbx, rcx
     mov r13, rcx
     add r13, rdx
-    dec r13
     and rbx, ~0x1FFFFF
     add r13, 0x1FFFFF
     and r13, ~0x1FFFFF
@@ -353,11 +391,11 @@ vmm_map_page:
     mov rdi, rax
     push rcx
     mov rcx, 512
-    xor r12, r12
+    mov r12, rax
+    xor eax, eax                    ; new tables start out empty
     rep stosq
     pop rcx
     pop rdi
-    mov r12, rax
     or r12, 0x03
     mov [rdi + r8 * 8], r12
     mov rax, r12
@@ -377,11 +415,11 @@ vmm_map_page:
     mov rdi, rax
     push rcx
     mov rcx, 512
-    xor r12, r12
+    mov r12, rax
+    xor eax, eax                    ; new tables start out empty
     rep stosq
     pop rcx
     pop rdi
-    mov r12, rax
     or r12, 0x03
     mov [rdi + r9 * 8], r12
     mov rax, r12
@@ -391,12 +429,11 @@ vmm_map_page:
     mov rdi, rax
 
     mov rax, [rdi + r10 * 8]
-    test rax, 0x01
-    jnz .pd_present
-
-    ; Existing large-page mappings must not be overwritten with a PT pointer
+    ; Existing large-page mappings must not be treated as a page table
     test rax, 0x80
     jnz .fail
+    test rax, 0x01
+    jnz .pd_present
 
     call pmm_alloc_page
     test rax, rax
@@ -405,11 +442,11 @@ vmm_map_page:
     mov rdi, rax
     push rcx
     mov rcx, 512
-    xor r12, r12
+    mov r12, rax
+    xor eax, eax                    ; new tables start out empty
     rep stosq
     pop rcx
     pop rdi
-    mov r12, rax
     or r12, 0x03
     mov [rdi + r10 * 8], r12
     mov rax, r12

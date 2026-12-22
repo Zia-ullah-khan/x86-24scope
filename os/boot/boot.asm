@@ -154,7 +154,7 @@ uefi_main:
     mov [total_blocks], rax
 
     ; Calculate partition size
-    movzx rdx, dword [block_size]
+    mov edx, [block_size]
     imul rax, rdx                           ; Size in bytes
     mov [disk_size_bytes], rax
 

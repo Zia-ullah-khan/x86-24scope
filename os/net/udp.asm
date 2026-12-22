@@ -51,6 +51,10 @@ udp_handle_packet:
     ; Extract Length
     movzx edx, word [rsi + UDP_LEN]
     xchg dl, dh                     ; edx = total length
+    cmp edx, 8
+    jb .done
+    cmp rdx, r12                    ; claims more than was received
+    ja .done
     sub edx, 8                      ; edx = payload length
 
     ; Calculate start of payload

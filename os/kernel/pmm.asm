@@ -125,6 +125,9 @@ pmm_free_region:
     test rcx, rcx
     jz .done
 
+    cmp rdx, BITMAP_SIZE_WORDS * 64 ; beyond what the bitmap can track
+    jae .done
+
     ; Clear bit in bitmap: index in rdx
     mov rax, rdx
     shr rax, 6                      ; Word index = page / 64
@@ -160,6 +163,9 @@ pmm_reserve_region:
 .loop:
     test r8, r8
     jz .done
+
+    cmp rcx, BITMAP_SIZE_WORDS * 64
+    jae .done
 
     ; Set bit in bitmap: index in rcx
     mov rax, rcx
@@ -254,6 +260,8 @@ pmm_free_page:
     push rsi
 
     shr rcx, 12                     ; Page index
+    cmp rcx, BITMAP_SIZE_WORDS * 64
+    jae .done
     mov rax, rcx
     shr rax, 6                      ; Word index
     and rcx, 63                     ; Bit index
@@ -266,6 +274,7 @@ pmm_free_page:
     ; Update stats
     lock inc qword [free_pages_count]
 
+.done:
     pop rsi
     pop rbx
     ret

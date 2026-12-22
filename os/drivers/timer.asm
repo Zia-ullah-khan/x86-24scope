@@ -22,15 +22,22 @@ PIT_COMMAND_PORT equ 0x43
 ; 1193182 Hz / 1000 Hz = 1193 divisor
 PIT_DIVISOR      equ 1193
 
-; Assumed TSC frequency for the fallback busy-wait (3 GHz).
-; Only used when the PIT is absent (e.g. Hyper-V Gen 2 has no 8254).
-TSC_CYCLES_PER_MS equ 3000000
+; TSC frequency assumed when CPUID does not report one (3 GHz).
+; The TSC is used when the PIT is absent (e.g. Hyper-V Gen 2 has no 8254) or
+; its clock is gated off, as firmware on recent laptops likes to do.
+DEFAULT_TSC_PER_MS equ 3000000
+
+; Ticks that must arrive before the PIT is trusted. One is not enough: if EOI
+; does not work, exactly one arrives and sleep_ms would hang forever.
+PIT_DETECT_TICKS equ 5
 
 timer_init:
     push rbp
     mov rbp, rsp
     push rcx
     push rdx
+
+    call tsc_calibrate
 
     ; 1. Register timer_handler for IRQ0 (vector 32)
     mov rcx, 32                     ; IRQ0 -> Vector 32
@@ -54,16 +61,17 @@ timer_init:
     ; Hyper-V Gen 2 and other modern platforms have no 8254; without this
     ; check sleep_ms would spin forever waiting for a tick.
     mov r8, [tick_count]
+    add r8, PIT_DETECT_TICKS
     rdtsc
     shl rdx, 32
     or rax, rdx
-    mov r9, rax
-    add r9, TSC_CYCLES_PER_MS * 100 ; Wait up to ~100ms worth of cycles
+    imul r9, [tsc_per_ms], 100      ; Wait up to ~100ms worth of cycles
+    add r9, rax
 
 .detect_loop:
     mov rax, [tick_count]
     cmp rax, r8
-    jne .pit_ok
+    jae .pit_ok
     pause
     rdtsc
     shl rdx, 32
@@ -126,15 +134,12 @@ sleep_ms:
     jmp .done
 
 .tsc_wait:
-    ; No PIT: burn cycles on the TSC and advance the tick counter in
-    ; software so get_ticks-based timeouts keep working.
-    mov rbx, rcx                    ; Milliseconds to wait
+    ; No PIT: burn cycles on the TSC
+    imul rcx, [tsc_per_ms]
     rdtsc
     shl rdx, 32
     or rax, rdx
-    mov rcx, rax
-    imul r8, rbx, TSC_CYCLES_PER_MS
-    add rcx, r8                     ; Target TSC value
+    add rcx, rax                    ; Target TSC value
 
 .tsc_loop:
     pause
@@ -144,21 +149,89 @@ sleep_ms:
     cmp rax, rcx
     jb .tsc_loop
 
-    lock add qword [tick_count], rbx
-
 .done:
     pop rdx
     pop rcx
     pop rbx
     ret
 
+; RAX = milliseconds since boot. Keeps all other registers.
 get_ticks:
+    cmp byte [pit_present], 0
+    je .tsc
     mov rax, [tick_count]
+    ret
+.tsc:
+    push rdx
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, [tsc_base]
+    xor edx, edx
+    div qword [tsc_per_ms]
+    pop rdx
+    ret
+
+; Record the TSC start value and its frequency, if CPUID knows it
+tsc_calibrate:
+    push rbx
+    push rcx
+    push rdx
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov [tsc_base], rax
+
+    xor eax, eax
+    cpuid
+    cmp eax, 0x15
+    jb .done
+    mov r8d, eax                    ; highest leaf
+
+    ; Leaf 15h: crystal Hz (ECX) * EBX / EAX
+    mov eax, 0x15
+    xor ecx, ecx
+    cpuid
+    test eax, eax
+    jz .base_clock
+    test ebx, ebx
+    jz .base_clock
+    test ecx, ecx
+    jz .base_clock
+    mov r9d, eax
+    mov eax, ecx
+    mov ecx, ebx
+    mul rcx
+    div r9
+    xor edx, edx
+    mov ecx, 1000
+    div rcx
+    jmp .store
+
+    ; Leaf 16h: base frequency in MHz
+.base_clock:
+    cmp r8d, 0x16
+    jb .done
+    mov eax, 0x16
+    xor ecx, ecx
+    cpuid
+    movzx eax, ax
+    imul eax, eax, 1000
+.store:
+    test rax, rax
+    jz .done
+    mov [tsc_per_ms], rax
+.done:
+    pop rdx
+    pop rcx
+    pop rbx
     ret
 
 section .data
 align 8
 tick_count dq 0
+tsc_base dq 0
+tsc_per_ms dq DEFAULT_TSC_PER_MS
 pit_present db 0
 
 msg_timer_init db "Timer: PIT initialized for 1ms resolution.", 13, 10, 0

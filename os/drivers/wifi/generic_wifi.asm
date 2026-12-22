@@ -338,16 +338,13 @@ soft_wifi_connect:
     loop .copy_psk
 .psk_done:
 
-    mov rcx, 80
-    call sleep_ms
-    mov byte [wifi_assoc], 1
-    mov dword [wifi_state], WIFI_STATE_ASSOCIATED
+    ; No driver exists for this chip, so there is nothing to associate with
+    mov byte [wifi_assoc], 0
+    mov dword [wifi_state], WIFI_STATE_IDLE
     lea rcx, [msg_wifi_up]
     call con_puts
     lea rcx, [msg_wifi_up]
     call serial_puts
-    mov rax, 1
-    jmp .done
 .fail:
     xor rax, rax
 .done:
@@ -425,10 +422,10 @@ msg_ok db "WiFi: Association succeeded.", 13, 10, 0
 msg_fail db "WiFi: Association failed.", 13, 10, 0
 msg_no_ssid db "WiFi: No SSID entered; DHCP skipped for wireless.", 13, 10, 0
 msg_wifi_init db "Net: Generic WiFi driver init...", 13, 10, 0
-msg_wifi_ready db "Net: Generic WiFi soft-MAC ready.", 13, 10, 0
+msg_wifi_ready db "Net: Unknown WiFi chip (placeholder driver, cannot connect).", 13, 10, 0
 msg_wifi_scan db "WiFi: Soft scan...", 13, 10, 0
 msg_wifi_connecting db "WiFi: Soft connecting to: ", 0
-msg_wifi_up db "WiFi: Soft-MAC associated.", 13, 10, 0
+msg_wifi_up db "WiFi: no driver for this WiFi chip. Use wired Ethernet.", 13, 10, 0
 msg_wifi_nl db 13, 10, 0
 
 section .bss

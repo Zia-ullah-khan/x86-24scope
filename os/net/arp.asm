@@ -63,6 +63,8 @@ arp_handle_packet:
     push r12
 
     mov rsi, rcx                    ; rsi = ARP header
+    cmp rdx, 28
+    jb .done
 
     ; Verify ARP Header Fields
     ; Hardware Type = 1 (Ethernet)

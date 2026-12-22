@@ -17,6 +17,7 @@ extern accept
 extern recv
 extern send
 extern closesocket
+extern setsockopt
 extern ExitProcess
 extern MessageBoxA
 extern InternetOpenA
@@ -31,6 +32,8 @@ extern _accept
 extern _recv
 extern _send
 extern _close
+extern _setsockopt
+extern _signal
 extern _exit
 extern _write
 extern _curl_easy_init
@@ -46,6 +49,8 @@ extern _perror
 %define recv _recv
 %define send _send
 %define close _close
+%define setsockopt _setsockopt
+%define signal _signal
 %define exit _exit
 %define write _write
 %define curl_easy_init _curl_easy_init
@@ -63,6 +68,8 @@ extern accept
 extern recv
 extern send
 extern close
+extern setsockopt
+extern signal
 extern exit
 extern write
 extern curl_easy_init
@@ -72,9 +79,25 @@ extern curl_easy_cleanup
 extern perror
 %endif
 
+; Socket option numbers differ between platforms
+%ifdef LINUX
+SOL_SOCKET   equ 1
+SO_REUSEADDR equ 2
+SO_RCVTIMEO  equ 20
+%else
+SOL_SOCKET   equ 0xFFFF
+SO_REUSEADDR equ 4
+SO_RCVTIMEO  equ 0x1006
+%endif
+SIGPIPE      equ 13
+
 section .data
 %ifdef WINDOWS
     wsa_version dw 2, 2
+    recv_timeout dd 2000                ; milliseconds
+%else
+    recv_timeout dq 2, 0                ; seconds, microseconds
+    opt_on dd 1
 %endif
     sockaddr:
 %ifdef MACOS
@@ -240,6 +263,8 @@ server_loop:
     mov r8, 1024
     xor r9, r9
     call os_recv
+    test eax, eax
+    jle close_client                    ; closed, failed or timed out
 
     call check_24data_online
     test eax, eax
@@ -293,6 +318,7 @@ build_response:
     xor r9, r9
     call os_send
 
+close_client:
     mov rcx, [client_socket]
     call os_close_socket
     jmp server_loop
@@ -438,10 +464,25 @@ os_listen:
     add rsp, 40
     ret
 
+; Browsers open spare connections and leave them silent; the timeout keeps
+; one from blocking everybody else
 os_accept:
-    sub rsp, 40
+    push rbx
+    sub rsp, 48
     call accept
-    add rsp, 40
+    mov rbx, rax
+    cmp rax, -1
+    je .done
+    mov rcx, rbx
+    mov edx, SOL_SOCKET
+    mov r8d, SO_RCVTIMEO
+    lea r9, [recv_timeout]
+    mov qword [rsp + 32], 4
+    call setsockopt
+.done:
+    mov rax, rbx
+    add rsp, 48
+    pop rbx
     ret
 
 os_recv:
@@ -484,6 +525,12 @@ os_perror:
 %else ; LINUX or MACOS
 
 os_init:
+    ; A client that disconnects mid-download must not kill the server
+    sub rsp, 8
+    mov edi, SIGPIPE
+    mov esi, 1                          ; SIG_IGN
+    call signal
+    add rsp, 8
     xor eax, eax
     ret
 
@@ -494,7 +541,19 @@ os_socket:
     mov rdi, rcx
     mov rsi, rdx
     mov rdx, r8
-    jmp socket
+    push rbx
+    call socket
+    movsxd rbx, eax                     ; int result: -1 must stay -1
+    ; Allow restarting while old connections are still in TIME_WAIT
+    mov edi, ebx
+    mov esi, SOL_SOCKET
+    mov edx, SO_REUSEADDR
+    lea rcx, [opt_on]
+    mov r8d, 4
+    call setsockopt
+    mov rax, rbx
+    pop rbx
+    ret
 
 os_bind:
     mov rdi, rcx
@@ -507,11 +566,24 @@ os_listen:
     mov rsi, rdx
     jmp listen
 
+; Browsers open spare connections and leave them silent; the timeout keeps
+; one from blocking everybody else
 os_accept:
     mov rdi, rcx
     mov rsi, rdx
     mov rdx, r8
-    jmp accept
+    push rbx
+    call accept
+    movsxd rbx, eax
+    mov edi, ebx
+    mov esi, SOL_SOCKET
+    mov edx, SO_RCVTIMEO
+    lea rcx, [recv_timeout]
+    mov r8d, 16
+    call setsockopt
+    mov rax, rbx
+    pop rbx
+    ret
 
 os_recv:
     mov rdi, rcx

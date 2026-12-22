@@ -17,6 +17,7 @@ extern accept
 extern recv
 extern send
 extern closesocket
+extern setsockopt
 extern ExitProcess
 extern MessageBoxA
 extern CreateFileA
@@ -40,6 +41,8 @@ extern _accept
 extern _recv
 extern _send
 extern _close
+extern _setsockopt
+extern _signal
 extern _open
 extern _read
 extern _lseek
@@ -56,6 +59,8 @@ extern _radar_html
 %define recv _recv
 %define send _send
 %define close _close
+%define setsockopt _setsockopt
+%define signal _signal
 %define open _open
 %define read _read
 %define lseek _lseek
@@ -73,6 +78,8 @@ extern accept
 extern recv
 extern send
 extern close
+extern setsockopt
+extern signal
 extern open
 extern read
 extern lseek
@@ -83,9 +90,25 @@ extern index_html
 extern radar_html
 %endif
 
+; Socket option numbers differ between platforms
+%ifdef LINUX
+SOL_SOCKET   equ 1
+SO_REUSEADDR equ 2
+SO_RCVTIMEO  equ 20
+%else
+SOL_SOCKET   equ 0xFFFF
+SO_REUSEADDR equ 4
+SO_RCVTIMEO  equ 0x1006
+%endif
+SIGPIPE      equ 13
+
 section .data
 %ifdef WINDOWS
     wsa_version dw 2, 2
+    recv_timeout dd 2000                ; milliseconds
+%else
+    recv_timeout dq 2, 0                ; seconds, microseconds
+    opt_on dd 1
 %endif
     sockaddr:
 %ifdef MACOS
@@ -199,9 +222,14 @@ server_loop:
 
     mov rcx, [client_socket]
     lea rdx, [request_buffer]
-    mov r8, 2048
+    mov r8, 2047                        ; leave room for the terminator
     xor r9, r9
     call os_recv
+    test eax, eax
+    jle after_req                       ; closed, failed or timed out
+    lea rdi, [request_buffer]
+    mov eax, eax
+    mov byte [rdi + rax], 0
 
     lea rdi, [request_buffer]
     call parse_path
@@ -529,7 +557,8 @@ try_static:
     mov r8d, eax
     xor r9, r9
     call os_send
-    jmp .read
+    test eax, eax
+    jg .read                            ; stop if the client went away
 
 .done:
     mov rcx, [file_handle]
@@ -643,10 +672,25 @@ os_listen:
     add rsp, 40
     ret
 
+; Browsers open spare connections and leave them silent; the timeout keeps
+; one from blocking everybody else
 os_accept:
-    sub rsp, 40
+    push rbx
+    sub rsp, 48
     call accept
-    add rsp, 40
+    mov rbx, rax
+    cmp rax, -1
+    je .done
+    mov rcx, rbx
+    mov edx, SOL_SOCKET
+    mov r8d, SO_RCVTIMEO
+    lea r9, [recv_timeout]
+    mov qword [rsp + 32], 4
+    call setsockopt
+.done:
+    mov rax, rbx
+    add rsp, 48
+    pop rbx
     ret
 
 os_recv:
@@ -718,6 +762,12 @@ os_error:
 %else ; LINUX or MACOS
 
 os_init:
+    ; A client that disconnects mid-download must not kill the server
+    sub rsp, 8
+    mov edi, SIGPIPE
+    mov esi, 1                          ; SIG_IGN
+    call signal
+    add rsp, 8
     xor eax, eax
     ret
 
@@ -728,7 +778,19 @@ os_socket:
     mov rdi, rcx
     mov rsi, rdx
     mov rdx, r8
-    jmp socket
+    push rbx
+    call socket
+    movsxd rbx, eax                     ; int result: -1 must stay -1
+    ; Allow restarting while old connections are still in TIME_WAIT
+    mov edi, ebx
+    mov esi, SOL_SOCKET
+    mov edx, SO_REUSEADDR
+    lea rcx, [opt_on]
+    mov r8d, 4
+    call setsockopt
+    mov rax, rbx
+    pop rbx
+    ret
 
 os_bind:
     mov rdi, rcx
@@ -741,11 +803,24 @@ os_listen:
     mov rsi, rdx
     jmp listen
 
+; Browsers open spare connections and leave them silent; the timeout keeps
+; one from blocking everybody else
 os_accept:
     mov rdi, rcx
     mov rsi, rdx
     mov rdx, r8
-    jmp accept
+    push rbx
+    call accept
+    movsxd rbx, eax
+    mov edi, ebx
+    mov esi, SOL_SOCKET
+    mov edx, SO_RCVTIMEO
+    lea rcx, [recv_timeout]
+    mov r8d, 16
+    call setsockopt
+    mov rax, rbx
+    pop rbx
+    ret
 
 os_recv:
     mov rdi, rcx
@@ -768,7 +843,12 @@ os_close_socket:
 os_open_file:
     mov rdi, rcx
     xor esi, esi
-    jmp open
+    sub rsp, 8
+    xor eax, eax
+    call open
+    movsxd rax, eax
+    add rsp, 8
+    ret
 
 os_get_file_size:
     push rbx

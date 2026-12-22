@@ -29,7 +29,13 @@ extern con_heartbeat
 extern serial_puts
 extern sleep_ms
 
+extern get_ticks
+
 ; HTTP constants
+FILE_CHUNK       equ 2097152        ; files are sent in pieces of this size
+                                    ; (a multiple of every FAT cluster size)
+REQUEST_MAX      equ 2047
+REQUEST_WAIT_MS  equ 2000
 header_len       equ 73
 http_ok_type_len equ 31
 http_len_tag_len equ 18
@@ -61,8 +67,7 @@ http_server_start:
     ; 3. Receive HTTP request
     mov rcx, [client_socket]
     lea rdx, [request_buffer]
-    mov r8, 2048
-    call os_recv
+    call recv_request
     test rax, rax
     jz .close_client
 
@@ -192,49 +197,67 @@ os_accept:
     pop rbp
     ret
 
-; Co-operative Receive
-os_recv:
-    push rbp
-    mov rbp, rsp
+; Receive a request up to the blank line that ends its headers; it may arrive
+; in several packets. Gives up waiting after REQUEST_WAIT_MS.
+; RCX = Socket ID, RDX = Buffer (REQUEST_MAX + 1 bytes)
+; RAX = length; the buffer is null-terminated
+recv_request:
     push rbx
     push rsi
-    push rdi
     push r12
     push r13
+    sub rsp, 40
 
     mov r12, rcx                    ; socket_id
     mov r13, rdx                    ; destination buffer
-    
+    xor ebx, ebx                    ; bytes received
+    call get_ticks
+    lea rsi, [rax + REQUEST_WAIT_MS]
+
 .loop:
-    ; Poll network
+    mov rcx, r12
+    lea rdx, [r13 + rbx]
+    mov r8d, REQUEST_MAX
+    sub r8, rbx
+    jz .done
+    call tcp_recv
+    add rbx, rax
+    mov byte [r13 + rbx], 0
+
+    xor ecx, ecx
+.scan:
+    lea rdx, [rcx + 4]
+    cmp rdx, rbx
+    ja .incomplete
+    cmp dword [r13 + rcx], 0x0A0D0A0D
+    je .done
+    inc rcx
+    jmp .scan
+
+.incomplete:
+    call get_ticks
+    cmp rax, rsi
+    jae .done
     lea rcx, [network_rx_buffer]
     call wifi_recv_packet
     test rax, rax
-    jz .no_rx
+    jz .idle
     lea rcx, [network_rx_buffer]
     mov rdx, rax
     call net_handle_packet
-.no_rx:
-    ; Try reading from TCP buffer
-    mov rcx, r12
-    mov rdx, r13
-    mov r8, 2048
-    call tcp_recv
-    test rax, rax
-    jnz .done
-
-    ; Sleep 1ms
+    jmp .loop
+.idle:
     mov rcx, 1
     call sleep_ms
     jmp .loop
 
 .done:
+    mov rax, rbx
+    add rsp, 40
     pop r13
     pop r12
-    pop rdi
     pop rsi
     pop rbx
-    pop rbp
     ret
 
 os_send:
@@ -439,6 +462,12 @@ try_static:
     mov [file_cluster], eax
     mov [file_size], edx
 
+    ; Read the first chunk before promising anything in the header
+    mov r12d, edx                   ; r12d = bytes left
+    call .read_chunk
+    test eax, eax
+    jz .fail
+
     ; 2. Determine Content Type
     lea rsi, [path_buffer]
     call choose_ctype               ; Returns pointer to ctype string in RAX
@@ -481,57 +510,20 @@ try_static:
     sub r8, rdx                     ; Header size
     call tcp_send_header
 
-    ; 5. Read and Send File Data in chunks (up to 32KB)
-    mov r12d, [file_cluster]
-    mov r13d, [file_size]           ; Remaining size
-
+    ; 5. Send the first chunk, then read and send the rest
 .send_loop:
-    test r13d, r13d
-    jz .done
-
-    mov r10d, 32768                 ; Chunk size = 32KB
-    cmp r13d, r10d
-    jae .read_chunk
-    mov r10d, r13d                  ; Remaining size is smaller
-
-.read_chunk:
-    ; Call FAT32 read: start cluster, size, destination buffer
-    ; But wait! fat32_read takes the start cluster, but it advances cluster chain!
-    ; Since our fat32_read reads the entire chain from start_cluster, we can just read
-    ; the whole file at once if it fits in a temporary page, or we can just read the whole file!
-    ; Let's see: how big are static files?
-    ; - 737.png: ~200KB.
-    ; - maps/Enroute Chart PTFS.svg: ~1.2MB.
-    ; Since we have 4GB of physical RAM, we can just allocate a buffer large enough
-    ; using pmm_alloc_page (or multiple pages) to read the entire file into memory,
-    ; and then send it in one go!
-    ; This is incredibly clean and avoids chunked state tracking!
-    ; Let's write the entire file reader:
-    ; Allocate enough pages: pages_needed = (file_size + 4095) / 4096
-    mov eax, [file_size]
-    add eax, 4095
-    shr eax, 12                     ; Pages
-    movzx ecx, ax                   ; Count
-    
-    ; Let's just allocate a single block of RAM. Since our PMM allocates single pages,
-    ; we can allocate a large block by calling pmm_alloc_page repeatedly, or
-    ; we can just use the large `file_temp_buffer` in .bss!
-    ; Since maps can be up to 2MB, let's declare a 2MB buffer in .bss:
-    ; `file_temp_buffer resb 2097152` (2MB)
-    ; This is extremely fast and avoids dynamic allocation overhead!
-    
-    lea r8, [file_temp_buffer]      ; Buffer
-    mov ecx, [file_cluster]         ; Start Cluster
-    mov edx, [file_size]            ; Size
-    call fat32_read                 ; Read entire file into buffer!
-    test rax, rax
-    jz .done
-
-    ; Send the entire file buffer
     mov rcx, [client_socket]
     lea rdx, [file_temp_buffer]
-    mov r8d, [file_size]
+    mov r8, r13
     call os_send
+    test rax, rax
+    jz .done                        ; client went away
+    sub r12d, r13d
+    jz .done
+    call .read_chunk
+    test eax, eax
+    jnz .send_loop
+    ; Read error: closing early tells the client the file is incomplete
 
 .done:
     add rsp, 1024
@@ -540,6 +532,22 @@ try_static:
     pop rdi
     pop rsi
     pop rbx
+    ret
+
+; Read up to FILE_CHUNK bytes of the R12D that remain, and advance
+; file_cluster. R13 = chunk size, EAX = 1 on success.
+.read_chunk:
+    mov r13d, FILE_CHUNK
+    cmp r12d, r13d
+    cmovb r13d, r12d
+    lea r8, [file_temp_buffer]
+    mov ecx, [file_cluster]
+    mov edx, r13d
+    call fat32_read
+    mov [file_cluster], edx
+    cmp rax, r13
+    sete al
+    movzx eax, al
     ret
 
 .fail:
@@ -573,6 +581,8 @@ choose_ctype:
     je .svg
     cmp eax, '.png'                 ; ".png" is 0x676E702E
     je .png
+    cmp eax, '.jpg'
+    je .jpg
 
 .binary:
     lea rax, [ctype_bin]
@@ -629,7 +639,7 @@ msg_http_err   db "HTTP: ERROR - Failed to bind port 8091!", 13, 10, 0
 
 section .bss
 alignb 16
-request_buffer resb 2048
+request_buffer resb REQUEST_MAX + 1
 response_buffer resb 4096           ; Buffer for HTTP headers
 path_buffer resb 1024
 digit_buf resb 32
@@ -637,4 +647,4 @@ page_content resq 1
 page_length resq 1
 
 alignb 4096
-file_temp_buffer resb 2097152       ; 2MB temporary buffer for loading static assets
+file_temp_buffer resb FILE_CHUNK

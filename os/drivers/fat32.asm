@@ -336,7 +336,7 @@ fat32_open:
 .comp_done:
     mov byte [comp_name + rcx], 0
     test ecx, ecx
-    jz .found_target
+    jz .not_found                   ; path names a directory, not a file
 
     mov al, [r12]
     cmp al, '/'
@@ -477,6 +477,9 @@ fat32_open:
     and al, 0x10
     jnz .is_dir
 
+    ; A file must be the last component of the path
+    cmp byte [r12], 0
+    jne .not_found
     mov edx, [r8 + DIR_FILE_SIZE]
     mov eax, r13d
     jmp .found_target
@@ -529,7 +532,8 @@ fat32_open:
 ; RCX = Start Cluster
 ; RDX = Size in bytes
 ; R8  = Destination Buffer
-; Returns RAX = Bytes read
+; Returns RAX = Bytes read (0 on error), RDX = Next cluster: when Size was a
+; multiple of the cluster size, pass it back in to continue reading
 fat32_read:
     push rbp
     mov rbp, rsp
@@ -601,6 +605,7 @@ fat32_read:
 .success:
     mov rax, [rsp]
     sub rax, r13
+    mov edx, r12d
     jmp .done
 
 .error:

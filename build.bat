@@ -3,7 +3,7 @@ setlocal enabledelayedexpansion
 
 echo Building project...
 echo Building frontend...
-"C:\Program Files\NASM\nasm.exe" -f win64 frontend\server.asm -o frontend.obj
+"C:\Program Files\NASM\nasm.exe" -f win64 %FRONTEND_DEFS% frontend\server.asm -o frontend.obj
 if errorlevel 1 (
     echo Failed to compile frontend\server.asm
     exit /b 1

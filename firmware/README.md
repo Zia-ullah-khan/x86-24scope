@@ -21,6 +21,15 @@ Rename or copy it to `IWLWIFI.UC` in this folder.
 The file must be a Linux **TLV** `.ucode` (starts with `00 00 00 00` + `IWL\\n`). The OS skips the
 88-byte TLV header and loads `SEC_RT` / related sections.
 
+## Licence
+
+The firmware is Intel's, not part of this project. Intel allows it to be
+redistributed unmodified, provided its copyright notice and disclaimer come
+with it: they are in `LICENCE.iwlwifi-firmware` (from linux-firmware). Keep
+that file next to any copy of the firmware you share. The build scripts copy
+it onto the ISO and USB stick along with the firmware. The OS web server does
+not serve either file.
+
 ## Credentials
 
 On boot the OS prompts for **SSID** and **Password** (keyboard or serial).

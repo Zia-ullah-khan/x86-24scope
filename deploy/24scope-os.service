@@ -1,0 +1,30 @@
+# systemd unit: keeps the 24Scope OS running under QEMU, restarting it if it
+# stops. Install (adjust /opt/x86-24scope and the user to your setup):
+#
+#   sudo cp deploy/24scope-os.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now 24scope-os
+#   journalctl -u 24scope-os -f        # QEMU messages; OS log: build/serial.log
+
+[Unit]
+Description=24Scope bare-metal OS web server (QEMU)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=24scope
+SupplementaryGroups=kvm
+WorkingDirectory=/opt/x86-24scope
+ExecStart=/opt/x86-24scope/deploy/run_os_server.sh
+Restart=always
+RestartSec=2
+
+# The VM needs nothing else from the host
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/x86-24scope/build
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

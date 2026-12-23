@@ -71,12 +71,18 @@ ip_handle_packet:
     mov r8d, [rsi + IP_DST_IP]
     call dhcp_get_our_ip            ; eax = our IP
     test eax, eax
-    jz .our_packet                  ; unbound: accept all (DHCP bring-up)
+    jz .unbound
     cmp r8d, eax
     je .our_packet
     cmp r8d, 0xFFFFFFFF             ; Broadcast
     je .our_packet
     jmp .done
+
+.unbound:
+    ; No address yet: DHCP offers may come addressed to the IP being offered,
+    ; so accept any destination, but only for UDP. TCP and ICMP wait for a lease.
+    cmp byte [rsi + IP_PROTO], 17
+    jne .done
 
 .our_packet:
     ; Save IP protocol BEFORE reading total length (which overwrites AL)

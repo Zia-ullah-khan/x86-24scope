@@ -14,7 +14,7 @@ if [ "$OS" = "Linux" ]; then
     ASM_FORMAT="elf64"
     ASM_DEFINE="-DLINUX"
     LINKER="gcc"
-    LDFLAGS="-no-pie"
+    LDFLAGS="-no-pie -pthread"
     CURL_LIBS="-lcurl"
 elif [ "$OS" = "Darwin" ]; then
     ASM_FORMAT="macho64"
@@ -28,7 +28,7 @@ else
 fi
 
 echo "Building frontend..."
-nasm -f $ASM_FORMAT $ASM_DEFINE frontend/server.asm -o frontend.o
+nasm -f $ASM_FORMAT $ASM_DEFINE $FRONTEND_DEFS frontend/server.asm -o frontend.o
 nasm -f $ASM_FORMAT $ASM_DEFINE frontend/pages/index.asm -o index.o
 nasm -f $ASM_FORMAT $ASM_DEFINE frontend/pages/radar.asm -o radar.o
 

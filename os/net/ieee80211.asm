@@ -11,6 +11,7 @@ global eth_send_packet
 
 extern wifi_send_packet
 extern wifi_get_mac
+extern wifi_is_loopback
 extern arp_handle_packet
 extern arp_cache_add
 extern ip_handle_packet
@@ -36,6 +37,29 @@ net_handle_packet:
     ; Check if packet is too small to contain even an Ethernet header (14 bytes)
     cmp rdi, 14
     jb .done
+
+    ; Drop frames meant for other machines. The e1000 runs in promiscuous
+    ; mode (its address filter can be locked by the management engine), so
+    ; filter here: only our own MAC and broadcast get through.
+    call wifi_is_loopback
+    test eax, eax
+    jnz .addressed_to_us
+    test byte [rsi], 1              ; group bit: broadcast or multicast
+    jnz .group
+    call net_our_mac
+    mov ecx, [rsi]
+    cmp ecx, [rax]
+    jne .done
+    mov cx, [rsi + 4]
+    cmp cx, [rax + 4]
+    jne .done
+    jmp .addressed_to_us
+.group:
+    cmp dword [rsi], 0xFFFFFFFF
+    jne .done                       ; multicast: nothing here uses it
+    cmp word [rsi + 4], 0xFFFF
+    jne .done
+.addressed_to_us:
 
     ; Note: on AX211, raw WiFi data frames are converted to standard 802.3 Ethernet frames
     ; by the firmware/driver wrapper. So the packet we receive from wifi_recv_packet
@@ -98,6 +122,33 @@ net_handle_packet:
     pop rbp
     ret
 
+; RAX = pointer to our MAC address, read from the driver once and cached
+net_our_mac:
+    cmp byte [our_mac_valid], 0
+    jne .have
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    lea rcx, [our_mac]
+    call wifi_get_mac
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    mov byte [our_mac_valid], 1
+.have:
+    lea rax, [our_mac]
+    ret
+
 ; Send a standard Ethernet frame
 ; RCX = Destination MAC address (6 bytes)
 ; RDX = EtherType (2 bytes, little endian)
@@ -158,3 +209,7 @@ eth_send_packet:
     pop rbx
     pop rbp
     ret
+
+section .data
+our_mac_valid db 0
+our_mac times 6 db 0

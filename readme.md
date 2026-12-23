@@ -83,6 +83,13 @@ To stop the servers, run:
 
 ---
 
+### 3. Hosting publicly
+
+The servers speak plain HTTP. To put the site on a public domain with HTTPS,
+run it behind Caddy: see [deploy/README.md](deploy/README.md).
+
+---
+
 ## Architecture details
 
 The host-side frontend server listens on port `8091` and routes `/` to the

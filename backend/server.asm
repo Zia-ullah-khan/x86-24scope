@@ -23,6 +23,9 @@ extern MessageBoxA
 extern InternetOpenA
 extern InternetOpenUrlA
 extern InternetCloseHandle
+extern InternetSetOptionA
+extern HttpQueryInfoA
+extern GetTickCount64
 
 %elifdef MACOS
 extern _socket
@@ -41,6 +44,7 @@ extern _curl_easy_setopt
 extern _curl_easy_perform
 extern _curl_easy_cleanup
 extern _perror
+extern _time
 
 %define socket _socket
 %define bind _bind
@@ -58,6 +62,7 @@ extern _perror
 %define curl_easy_perform _curl_easy_perform
 %define curl_easy_cleanup _curl_easy_cleanup
 %define perror _perror
+%define time _time
 %define main _main
 
 %elifdef LINUX
@@ -77,6 +82,7 @@ extern curl_easy_setopt
 extern curl_easy_perform
 extern curl_easy_cleanup
 extern perror
+extern time
 %endif
 
 ; Socket option numbers differ between platforms
@@ -91,10 +97,37 @@ SO_RCVTIMEO  equ 0x1006
 %endif
 SIGPIPE      equ 13
 
+; The upstream is checked at most once per CACHE_SECONDS, however many
+; visitors there are, and each check gives up after CHECK_TIMEOUT_MS.
+CACHE_SECONDS    equ 30
+CHECK_TIMEOUT_MS equ 5000
+
+; WinInet
+INTERNET_OPEN_TYPE_PRECONFIG    equ 0
+INTERNET_OPTION_CONNECT_TIMEOUT equ 2
+INTERNET_OPTION_SEND_TIMEOUT    equ 5
+INTERNET_OPTION_RECEIVE_TIMEOUT equ 6
+INTERNET_FLAG_RELOAD            equ 0x80000000  ; always ask the server
+INTERNET_FLAG_NO_CACHE_WRITE    equ 0x04000000
+INTERNET_FLAG_SECURE            equ 0x00800000
+INTERNET_FLAG_NO_UI             equ 0x00000200
+HTTP_QUERY_STATUS_CODE          equ 19
+HTTP_QUERY_FLAG_NUMBER          equ 0x20000000
+
+; libcurl options
+CURLOPT_URL            equ 10002
+CURLOPT_USERAGENT      equ 10018
+CURLOPT_WRITEFUNCTION  equ 20011
+CURLOPT_FAILONERROR    equ 45
+CURLOPT_TIMEOUT        equ 13
+CURLOPT_CONNECTTIMEOUT equ 78
+CURLOPT_NOSIGNAL       equ 99
+
 section .data
 %ifdef WINDOWS
     wsa_version dw 2, 2
     recv_timeout dd 2000                ; milliseconds
+    check_timeout dd CHECK_TIMEOUT_MS
 %else
     recv_timeout dq 2, 0                ; seconds, microseconds
     opt_on dd 1
@@ -194,9 +227,14 @@ section .bss
     response_buffer resb 4096
     client_socket resq 1
     request_buffer resb 1024
+    cached_online resd 1
+    cache_valid resd 1
+    cache_time resq 1                   ; seconds, from os_now
 %ifdef WINDOWS
     internet_session resq 1
     internet_handle resq 1
+    http_status resd 1
+    http_status_len resd 1
 %endif
 
 section .text
@@ -266,7 +304,7 @@ server_loop:
     test eax, eax
     jle close_client                    ; closed, failed or timed out
 
-    call check_24data_online
+    call status_cached
     test eax, eax
     jz use_offline_page
     lea rax, [online_page]
@@ -323,36 +361,92 @@ close_client:
     call os_close_socket
     jmp server_loop
 
+; EAX = 1 if 24data is online. Asks the upstream at most once per
+; CACHE_SECONDS; in between, every visitor gets the last answer.
+status_cached:
+    push rbx
+    sub rsp, 32
+    call os_now
+    mov rbx, rax
+    cmp dword [cache_valid], 0
+    je .refresh
+    sub rax, [cache_time]
+    cmp rax, CACHE_SECONDS
+    jb .cached
+.refresh:
+    call check_24data_online
+    mov [cached_online], eax
+    mov [cache_time], rbx
+    mov dword [cache_valid], 1
+.cached:
+    mov eax, [cached_online]
+    add rsp, 32
+    pop rbx
+    ret
+
+; EAX = 1 if the controllers endpoint answers with a 2xx or 3xx status
 check_24data_online:
 %ifdef WINDOWS
-    sub rsp, 56
+    push rbx
+    sub rsp, 48
 
     lea rcx, [user_agent]
-    mov rdx, 1
+    mov edx, INTERNET_OPEN_TYPE_PRECONFIG
     xor r8, r8
     xor r9, r9
+    mov qword [rsp + 32], 0
     call InternetOpenA
     test rax, rax
     jz .offline
     mov [internet_session], rax
 
-    mov rcx, rax
+    ; Without these, WinInet waits tens of seconds on a dead upstream
+    mov ebx, INTERNET_OPTION_CONNECT_TIMEOUT
+    call .set_timeout
+    mov ebx, INTERNET_OPTION_SEND_TIMEOUT
+    call .set_timeout
+    mov ebx, INTERNET_OPTION_RECEIVE_TIMEOUT
+    call .set_timeout
+
+    mov rcx, [internet_session]
     lea rdx, [status_url]
     xor r8, r8
     xor r9, r9
-    mov qword [rsp + 32], 0x00800000
+    mov eax, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE | INTERNET_FLAG_NO_UI
+    mov qword [rsp + 32], rax
     mov qword [rsp + 40], 0
     call InternetOpenUrlA
     test rax, rax
     jz .close_session_offline
     mov [internet_handle], rax
 
+    ; A response alone is not enough: a 5xx means the service is down
+    mov dword [http_status], 0
+    mov dword [http_status_len], 4
+    mov rcx, [internet_handle]
+    mov edx, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER
+    lea r8, [http_status]
+    lea r9, [http_status_len]
+    mov qword [rsp + 32], 0
+    call HttpQueryInfoA
+    xor ebx, ebx
+    test eax, eax
+    jz .close_handle
+    mov eax, [http_status]
+    cmp eax, 200
+    jb .close_handle
+    cmp eax, 400
+    jae .close_handle
+    mov ebx, 1
+
+.close_handle:
     mov rcx, [internet_handle]
     call InternetCloseHandle
     mov rcx, [internet_session]
     call InternetCloseHandle
-    mov eax, 1
-    add rsp, 56
+    mov eax, ebx
+    add rsp, 48
+    pop rbx
     ret
 
 .close_session_offline:
@@ -360,7 +454,19 @@ check_24data_online:
     call InternetCloseHandle
 .offline:
     xor eax, eax
-    add rsp, 56
+    add rsp, 48
+    pop rbx
+    ret
+
+; EBX = option number
+.set_timeout:
+    sub rsp, 40
+    mov rcx, [internet_session]
+    mov edx, ebx
+    lea r8, [check_timeout]
+    mov r9d, 4
+    call InternetSetOptionA
+    add rsp, 40
     ret
 %else ; LINUX or MACOS
     push rbp
@@ -374,26 +480,47 @@ check_24data_online:
     mov rbx, rax
 
     mov rdi, rbx
-    mov rsi, 10002
+    mov esi, CURLOPT_URL
     lea rdx, [status_url]
     xor eax, eax
     call curl_easy_setopt
 
     mov rdi, rbx
-    mov rsi, 10018
+    mov esi, CURLOPT_USERAGENT
     lea rdx, [user_agent]
     xor eax, eax
     call curl_easy_setopt
 
+    ; A plain GET (some servers refuse HEAD); the body is thrown away
     mov rdi, rbx
-    mov rsi, 44
-    mov rdx, 1
+    mov esi, CURLOPT_WRITEFUNCTION
+    lea rdx, [discard_body]
+    xor eax, eax
+    call curl_easy_setopt
+
+    ; HTTP 400 and up counts as a failure, not as "online"
+    mov rdi, rbx
+    mov esi, CURLOPT_FAILONERROR
+    mov edx, 1
     xor eax, eax
     call curl_easy_setopt
 
     mov rdi, rbx
-    mov rsi, 13
-    mov rdx, 5
+    mov esi, CURLOPT_TIMEOUT
+    mov edx, CHECK_TIMEOUT_MS / 1000
+    xor eax, eax
+    call curl_easy_setopt
+
+    mov rdi, rbx
+    mov esi, CURLOPT_CONNECTTIMEOUT
+    mov edx, 3
+    xor eax, eax
+    call curl_easy_setopt
+
+    ; No signals for timeouts: safe without a signal handler
+    mov rdi, rbx
+    mov esi, CURLOPT_NOSIGNAL
+    mov edx, 1
     xor eax, eax
     call curl_easy_setopt
 
@@ -415,6 +542,12 @@ check_24data_online:
     pop r12
     pop rbx
     pop rbp
+    ret
+
+; size_t discard_body(char *data, size_t size, size_t nmemb, void *user)
+discard_body:
+    mov rax, rsi
+    imul rax, rdx
     ret
 %endif
 
@@ -522,6 +655,16 @@ os_error:
 os_perror:
     ret
 
+; RAX = seconds since boot
+os_now:
+    sub rsp, 40
+    call GetTickCount64
+    xor edx, edx
+    mov ecx, 1000
+    div rcx
+    add rsp, 40
+    ret
+
 %else ; LINUX or MACOS
 
 os_init:
@@ -620,6 +763,14 @@ os_perror:
     mov rdi, rcx
     sub rsp, 8
     call perror
+    add rsp, 8
+    ret
+
+; RAX = seconds since the epoch
+os_now:
+    sub rsp, 8
+    xor edi, edi
+    call time
     add rsp, 8
     ret
 

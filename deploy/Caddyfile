@@ -1,0 +1,32 @@
+# Public HTTPS front for the 24Scope assembly server.
+#
+# Caddy gets and renews a free Let's Encrypt certificate for SITE_ADDRESS,
+# redirects http:// to https://, compresses responses, and forwards requests
+# to the assembly server listening on 127.0.0.1:8091.
+#
+#   SITE_ADDRESS=radar.example.com caddy run --config deploy/Caddyfile
+#
+# See deploy/README.md for the full setup.
+
+{$SITE_ADDRESS} {
+	# The map SVGs are up to 12 MB; compression trims roughly a quarter
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+		-Server
+	}
+
+	# Map charts and plane icons rarely change; let browsers cache them
+	@assets path /maps/* "/Plane Icons/*"
+	header @assets Cache-Control "public, max-age=86400"
+
+	reverse_proxy 127.0.0.1:8091 {
+		# The assembly server closes every connection after one response
+		transport http {
+			keepalive off
+		}
+	}
+}

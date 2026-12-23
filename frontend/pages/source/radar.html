@@ -5,7 +5,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>24Scope Radar</title>
-  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css"
+    integrity="sha384-MinO0mNliZ3vwppuPOUnGa+iq619pfMhLVUXfC4LHwSCvF9H+6P/KO4Q7qBOYV5V" crossorigin="anonymous">
   <style>
     :root {
       color-scheme: dark;
@@ -217,7 +218,8 @@
       </div>
     </div>
   </div>
-  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"
+    integrity="sha384-SYKAG6cglRMN0RVvhNeBY0r3FYKNOJtznwA0v7B5Vp9tr31xAHsZC0DqkQ/pZDmj" crossorigin="anonymous"></script>
   <script>
 
     const STUDS_TO_METERS = 1852 / 3307.14286;
@@ -244,7 +246,8 @@
     }
 
     function getPlaneIconName(aircraftType) {
-      if (AIRCRAFT_TYPE_TO_ICON[aircraftType]) return AIRCRAFT_TYPE_TO_ICON[aircraftType];
+      // hasOwn: a type such as "constructor" must not match Object.prototype
+      if (Object.hasOwn(AIRCRAFT_TYPE_TO_ICON, aircraftType)) return AIRCRAFT_TYPE_TO_ICON[aircraftType];
       const lower = (aircraftType || "").toLowerCase();
       if (lower.includes("737")) return "plane-737";
       if (lower.includes("747")) return "plane-747";
@@ -338,36 +341,42 @@
     }
 
     function normalizeAircraftPayload(data) {
-      if (!data) return {};
+      if (!data || typeof data !== "object") return {};
       if (data.aircraft && typeof data.aircraft === "object") data = data.aircraft;
-      const out = {};
-      if (Array.isArray(data)) {
-        for (const ac of data) {
-          const cs = ac.callsign || ac.Callsign || ac.name;
-          if (!cs) continue;
-          out[cs] = normalizeOneAircraft(cs, ac);
-        }
-        return out;
-      }
-      if (typeof data === "object") {
-        for (const [cs, ac] of Object.entries(data)) {
-          if (!ac || typeof ac !== "object") continue;
-          out[cs] = normalizeOneAircraft(cs, ac);
-        }
+      // No prototype: a callsign such as "__proto__" stays an ordinary key
+      const out = Object.create(null);
+      const entries = Array.isArray(data)
+        ? data.map(ac => [ac && (ac.callsign || ac.Callsign || ac.name), ac])
+        : Object.entries(data);
+      for (const [rawCs, ac] of entries) {
+        if (!ac || typeof ac !== "object") continue;
+        const cs = typeof rawCs === "string" || typeof rawCs === "number" ? String(rawCs).slice(0, 32) : "";
+        if (!cs) continue;
+        out[cs] = normalizeOneAircraft(cs, ac);
       }
       return out;
     }
 
+    // Feeds are third-party data: coerce every field to the type we draw with
+    function num(...values) {
+      for (const v of values) {
+        const n = typeof v === "string" ? parseFloat(v) : v;
+        if (typeof n === "number" && Number.isFinite(n)) return n;
+      }
+      return 0;
+    }
+
     function normalizeOneAircraft(cs, ac) {
-      const pos = ac.position || {};
+      const pos = ac.position && typeof ac.position === "object" ? ac.position : {};
+      const type = ac.aircraftType || ac.type || ac.AircraftType;
       return {
         callsign: cs,
-        aircraftType: ac.aircraftType || ac.type || ac.AircraftType || "General Aviation",
-        heading: ac.heading || ac.Heading || 0,
-        altitude: ac.altitude || ac.Altitude || 0,
-        groundSpeed: ac.groundSpeed || ac.speed || ac.GroundSpeed || 0,
+        aircraftType: typeof type === "string" && type ? type.slice(0, 64) : "General Aviation",
+        heading: num(ac.heading, ac.Heading),
+        altitude: num(ac.altitude, ac.Altitude),
+        groundSpeed: num(ac.groundSpeed, ac.speed, ac.GroundSpeed),
         isOnGround: !!(ac.isOnGround || ac.onGround),
-        position: { x: pos.x || ac.x || 0, y: pos.y || ac.y || 0 }
+        position: { x: num(pos.x, ac.x), y: num(pos.y, ac.y) }
       };
     }
 
@@ -651,7 +660,17 @@
     });
 
     initMap();
-    requestAnimationFrame(function tick() { renderAircraft(); requestAnimationFrame(tick); });
+    // Tracks move a few pixels per second, so ~10 redraws a second look the
+    // same as 60 and spare phone batteries
+    const RENDER_INTERVAL_MS = 100;
+    let lastRender = 0;
+    requestAnimationFrame(function tick(now) {
+      if (now - lastRender >= RENDER_INTERVAL_MS) {
+        lastRender = now;
+        renderAircraft();
+      }
+      requestAnimationFrame(tick);
+    });
 
   </script>
 </body>
